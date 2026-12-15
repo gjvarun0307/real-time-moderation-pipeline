@@ -106,7 +106,9 @@ def build_service(settings: IngestSettings) -> IngestService:
         source=JetstreamSource(settings, cursor_store),
         identifier=identifier,
         dedup=BloomDedup(),
-        queue=AdaptiveQueue(maxsize=settings.queue_max),
+        queue=AdaptiveQueue(
+            maxsize=settings.queue_max, sample_rate_floor=settings.ingest_sample_rate_floor
+        ),
         producer=PostsProducer(
             settings.kafka_bootstrap_servers, settings.posts_raw_topic, settings.dlq_topic
         ),

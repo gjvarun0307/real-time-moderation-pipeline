@@ -58,6 +58,12 @@ classifier_rollup_writes_total = Counter(
     "Verdicts folded into a 1-minute rollup counter instead of a full row",
 )
 
+classifier_persist_failures_total = Counter(
+    "classifier_persist_failures_total",
+    "Verdicts that failed to write to Postgres and were routed to the DLQ, by persist reason",
+    ["persist_reason"],
+)
+
 classifier_verdict_latency_seconds = Histogram(
     "classifier_verdict_latency_seconds",
     "Time from event_time to decided_time",

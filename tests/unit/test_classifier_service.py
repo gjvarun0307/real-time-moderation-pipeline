@@ -1,6 +1,7 @@
 import time
 from types import SimpleNamespace
 
+import asyncpg
 import orjson
 
 from classifier import service as service_module
@@ -8,6 +9,7 @@ from classifier.budget_guard import BudgetDecision
 from classifier.service import ClassifierService
 from classifier.tier1.model import Tier1Result
 from common.config import ClassifierSettings
+from common.metrics import classifier_persist_failures_total
 from common.schemas import EscalateMessage, PostsRawMessage, Verdict
 
 
@@ -41,6 +43,7 @@ class FakeProducer:
         self.stopped = False
         self.produced: list[Verdict] = []
         self.escalated: list[EscalateMessage] = []
+        self.dlq: list[tuple[str, object]] = []
 
     async def start(self) -> None:
         self.started = True
@@ -54,13 +57,17 @@ class FakeProducer:
     async def produce_escalate(self, message: EscalateMessage) -> None:
         self.escalated.append(message)
 
+    async def produce_dlq(self, reason: str, raw_payload: object) -> None:
+        self.dlq.append((reason, raw_payload))
+
 
 class FakeStore:
-    def __init__(self) -> None:
+    def __init__(self, fail: bool = False) -> None:
         self.started = False
         self.stopped = False
         self.inserted: list[tuple[Verdict, str]] = []
         self.rolled_up: list[Verdict] = []
+        self._fail = fail
 
     async def start(self) -> None:
         self.started = True
@@ -69,9 +76,13 @@ class FakeStore:
         self.stopped = True
 
     async def insert_verdict(self, verdict: Verdict, reason: str) -> None:
+        if self._fail:
+            raise asyncpg.PostgresError("database is full")
         self.inserted.append((verdict, reason))
 
     async def upsert_rollup(self, verdict: Verdict) -> None:
+        if self._fail:
+            raise asyncpg.PostgresError("database is full")
         self.rolled_up.append(verdict)
 
 
@@ -148,10 +159,10 @@ def _fixed_decision(decision: str) -> Verdict:
     )
 
 
-def _build(raw_values: list[bytes], allow_sample_bps: int = 0):
+def _build(raw_values: list[bytes], allow_sample_bps: int = 0, store_fails: bool = False):
     consumer = FakeConsumer(raw_values)
     producer = FakeProducer()
-    store = FakeStore()
+    store = FakeStore(fail=store_fails)
     budget_guard = FakeBudgetGuard()
     service = ClassifierService(
         settings=_settings(allow_sample_bps),
@@ -239,6 +250,40 @@ async def test_escalate_message_is_produced_and_skips_verdict_path(monkeypatch):
     assert producer.produced == []
     assert store.inserted == []
     assert store.rolled_up == []
+    assert consumer.commits == 1
+
+
+async def test_persist_failure_on_insert_is_routed_to_dlq_and_commits_anyway(monkeypatch):
+    monkeypatch.setattr(service_module, "decide", _fixed_result(_fixed_decision("BLOCK")))
+    service, consumer, producer, store, _ = _build([_post_bytes()], store_fails=True)
+
+    before = classifier_persist_failures_total.labels(persist_reason="block")._value.get()
+    await service.run_consume_loop()
+    after = classifier_persist_failures_total.labels(persist_reason="block")._value.get()
+
+    assert store.inserted == []
+    assert len(producer.dlq) == 1
+    reason, payload = producer.dlq[0]
+    assert reason == "persist_failed"
+    assert payload["post_uri"] == "at://did:plc:a/app.bsky.feed.post/1"
+    assert after == before + 1
+    # the point of the fix: a persist failure no longer blocks the commit
+    assert consumer.commits == 1
+
+
+async def test_persist_failure_on_rollup_is_routed_to_dlq_and_commits_anyway(monkeypatch):
+    monkeypatch.setattr(service_module, "decide", _fixed_result(_fixed_decision("ALLOW")))
+    service, consumer, producer, store, _ = _build(
+        [_post_bytes()], allow_sample_bps=0, store_fails=True
+    )
+
+    before = classifier_persist_failures_total.labels(persist_reason="rollup")._value.get()
+    await service.run_consume_loop()
+    after = classifier_persist_failures_total.labels(persist_reason="rollup")._value.get()
+
+    assert store.rolled_up == []
+    assert len(producer.dlq) == 1
+    assert after == before + 1
     assert consumer.commits == 1
 
 

@@ -86,6 +86,45 @@ def test_queue_full_is_tracked_separately_from_sampled_out():
     assert after == before + 1
 
 
+def test_sample_rate_floor_caps_admission_at_normal_utilization():
+    maxsize = 1000
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=maxsize, sample_rate_floor=0.02)
+
+    admitted = 0
+    attempts = 5000
+    for i in range(attempts):
+        if q.offer(f"probe-{i}", f"item-{i}"):
+            admitted += 1
+
+    # NORMAL utilization would otherwise admit everything (rate 1.00);
+    # the floor caps it at 2% regardless
+    assert 0.01 < admitted / attempts < 0.04
+
+
+def test_sample_rate_floor_does_not_relax_tighter_tier_sampling():
+    maxsize = 1000
+    # a floor above CRITICAL's 0.05 tier rate should not let more through
+    # than the tier itself allows
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=maxsize, sample_rate_floor=0.50)
+    for i in range(950):  # utilization 0.95 -> CRITICAL, rate 0.05
+        q.queue.put_nowait(f"prefill-{i}")
+
+    admitted = 0
+    attempts = 2000
+    for i in range(attempts):
+        if q.offer(f"probe-{i}", f"probe-item-{i}"):
+            admitted += 1
+
+    assert admitted / attempts < 0.10
+
+
+def test_default_sample_rate_floor_admits_everything_at_normal_utilization():
+    # matches the pre-floor behavior other tests rely on
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=1000)
+    for i in range(600):
+        assert q.offer(f"key-{i}", f"item-{i}") is True
+
+
 def test_tier_transition_updates_gauges():
     q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=10)
     for i in range(8):  # utilization 0.8 -> DEGRADED, rate 0.50

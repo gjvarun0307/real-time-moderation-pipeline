@@ -15,6 +15,7 @@ from classifier.tier1.model import Tier1Model
 from common.config import ClassifierSettings
 from common.metrics import (
     classifier_consumer_lag,
+    classifier_persist_failures_total,
     classifier_persisted_total,
     classifier_rollup_writes_total,
     classifier_verdict_latency_seconds,
@@ -98,12 +99,20 @@ class ClassifierService:
         classifier_verdict_latency_seconds.observe(verdict.latency_ms / 1000)
 
         reason = persist_reason(verdict, self._settings.allow_sample_bps)
-        if reason is not None:
-            await self._store.insert_verdict(verdict, reason)
-            classifier_persisted_total.labels(persist_reason=reason).inc()
-        else:
-            await self._store.upsert_rollup(verdict)
-            classifier_rollup_writes_total.inc()
+        try:
+            if reason is not None:
+                await self._store.insert_verdict(verdict, reason)
+                classifier_persisted_total.labels(persist_reason=reason).inc()
+            else:
+                await self._store.upsert_rollup(verdict)
+                classifier_rollup_writes_total.inc()
+        except Exception:
+            # a persistence failure here must not block the offset
+            # commit below, or the consumer never advances past this
+            # record. Route it to the DLQ instead of silently dropping it.
+            logger.exception("classifier_persist_failed", persist_reason=reason)
+            classifier_persist_failures_total.labels(persist_reason=reason or "rollup").inc()
+            await self._producer.produce_dlq("persist_failed", verdict.model_dump())
 
 
 def build_service(settings: ClassifierSettings) -> ClassifierService:
@@ -140,7 +149,10 @@ def build_service(settings: ClassifierSettings) -> ClassifierService:
             settings.kafka_bootstrap_servers, settings.posts_raw_topic, settings.consumer_group
         ),
         producer=VerdictProducer(
-            settings.kafka_bootstrap_servers, settings.verdicts_topic, settings.escalate_topic
+            settings.kafka_bootstrap_servers,
+            settings.verdicts_topic,
+            settings.escalate_topic,
+            settings.dlq_topic,
         ),
         store=VerdictStore(settings.database_url),
         tier0_lexicons=tier0_lexicons,

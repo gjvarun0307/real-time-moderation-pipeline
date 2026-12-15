@@ -31,6 +31,14 @@ class IngestSettings(BaseSettings):
     # ~40/sec rate is 500s of buffer and will never fill.
     queue_max: int = 20_000
 
+    # Unconditional cap on admission into Redpanda, independent of
+    # AdaptiveQueue's own in-process queue pressure (queue_max above
+    # rarely gets close to full at these volumes). Applied in
+    # AdaptiveQueue.offer as min(floor, tier_rate), so queue-pressure
+    # sampling still tightens further below it if the queue ever does
+    # fill.
+    ingest_sample_rate_floor: float = 0.02
+
     # Redpanda. Service name matches infra/k8s/base/redpanda/service.yaml.
     kafka_bootstrap_servers: str = "redpanda:9092"
     posts_raw_topic: str = "posts.raw"
@@ -52,6 +60,7 @@ class ClassifierSettings(BaseSettings):
     posts_raw_topic: str = "posts.raw"
     verdicts_topic: str = "moderation.verdicts"
     escalate_topic: str = "moderation.escalate"
+    dlq_topic: str = "moderation.dlq"
     consumer_group: str = "classifier"
 
     # No default on purpose — must come from env, never hardcoded.

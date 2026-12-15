@@ -23,9 +23,10 @@ class AdaptiveQueue[T]:
     as it fills, rather than blocking or growing unbounded.
     """
 
-    def __init__(self, maxsize: int) -> None:
+    def __init__(self, maxsize: int, sample_rate_floor: float = 1.0) -> None:
         self.queue: asyncio.Queue[T] = asyncio.Queue(maxsize=maxsize)
         self._maxsize = maxsize
+        self._sample_rate_floor = sample_rate_floor
         self._current_tier = "NORMAL"
 
     def offer(self, key: str, item: T) -> bool:
@@ -34,7 +35,11 @@ class AdaptiveQueue[T]:
         utilization tier. Returns whether it was admitted.
         """
         utilization = self.queue.qsize() / self._maxsize
-        tier, rate = sample_tier(utilization)
+        tier, tier_rate = sample_tier(utilization)
+        # the configured floor is an unconditional cap; tier-based
+        # sampling can still push the rate lower if the queue itself
+        # is under pressure, but never higher than the floor
+        rate = min(self._sample_rate_floor, tier_rate)
         ingest_sample_rate.set(rate)
 
         if tier != self._current_tier:
