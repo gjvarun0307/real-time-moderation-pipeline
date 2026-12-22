@@ -15,7 +15,7 @@ from adjudicator.providers.base import AdjudicationProvider
 from adjudicator.providers.gemini import GeminiProvider
 from adjudicator.providers.groq import GroqProvider
 from adjudicator.token_bucket import TokenBucket
-from adjudicator.verdict_builder import build_verdict
+from adjudicator.verdict_builder import build_fallback_verdict, build_verdict
 from common.config import AdjudicatorSettings
 from common.metrics import (
     adjudicator_consumer_lag,
@@ -152,16 +152,17 @@ class AdjudicatorService:
                 {"escalate_message": message.model_dump(), **(outcome.context or {})},
             )
             adjudicator_dlq_total.labels(reason=reason).inc()
-            return
+            verdict = build_fallback_verdict(message, self._settings.tau_mid)
+        else:
+            assert outcome.response is not None
+            assert outcome.provider is not None
+            verdict = build_verdict(
+                message,
+                outcome.response,
+                provider=outcome.provider,
+                prompt_version=self._prompt_builder.version,
+            )
 
-        assert outcome.response is not None
-        assert outcome.provider is not None
-        verdict = build_verdict(
-            message,
-            outcome.response,
-            provider=outcome.provider,
-            prompt_version=self._prompt_builder.version,
-        )
         await self._producer.produce_verdict(verdict)
         record_verdict(verdict)
         await save_verdict(self._store, self._producer, verdict, self._settings.allow_sample_bps)

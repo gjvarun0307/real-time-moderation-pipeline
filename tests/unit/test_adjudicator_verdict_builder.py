@@ -1,4 +1,9 @@
-from adjudicator.verdict_builder import build_verdict
+import time
+import uuid
+
+import pytest
+
+from adjudicator.verdict_builder import build_fallback_verdict, build_verdict
 from common.schemas import AdjudicateResponse, EscalateMessage
 
 
@@ -82,8 +87,6 @@ def test_verdict_not_flagged_low_confidence_or_sampled_out():
 
 
 def test_latency_is_never_negative_even_for_a_future_event_time():
-    import time
-
     future_us = int(time.time() * 1_000_000) + 60_000_000
     verdict = build_verdict(
         _message(event_time_us=future_us),
@@ -91,5 +94,64 @@ def test_latency_is_never_negative_even_for_a_future_event_time():
         provider="groq",
         prompt_version="adjudicate_v1",
     )
+
+    assert verdict.latency_ms == 0
+
+
+def test_fallback_carries_message_fields_and_tier1_scores():
+    message = _message().model_copy(
+        update={
+            "lang_predicted": "es",
+            "lang_declared": "pt",
+            "lang_confidence": 0.7,
+            "source": "replay",
+            "tier1_score_toxic": 0.61,
+            "tier1_score_severe": 0.11,
+            "tier1_score_obscene": 0.22,
+            "tier1_score_threat": 0.33,
+            "tier1_score_insult": 0.44,
+            "tier1_score_identity": 0.55,
+        }
+    )
+
+    verdict = build_fallback_verdict(message, tau_mid=0.5)
+
+    assert verdict.id != message.id
+    assert uuid.UUID(verdict.id).version == 7
+    assert verdict.post_uri == message.post_uri
+    assert verdict.author_hash == message.author_hash
+    assert verdict.lang_predicted == "es"
+    assert verdict.lang_declared == "pt"
+    assert verdict.lang_confidence == 0.7
+    assert verdict.source == "replay"
+    assert verdict.event_time_us == message.event_time_us
+    assert verdict.score_toxic == 0.61
+    assert verdict.score_severe == 0.11
+    assert verdict.score_obscene == 0.22
+    assert verdict.score_threat == 0.33
+    assert verdict.score_insult == 0.44
+    assert verdict.score_identity == 0.55
+    assert verdict.model_version == message.tier1_model_version
+    assert verdict.resolved_tier == 1
+    assert verdict.low_confidence is True
+    assert verdict.escalation_sampled_out is False
+    assert verdict.prompt_version is None
+    assert verdict.adjudicator_provider is None
+    assert verdict.latency_ms == (verdict.decided_time_us - message.event_time_us) // 1000
+
+
+@pytest.mark.parametrize(
+    ("score", "decision"), [(0.49, "ALLOW"), (0.5, "ALLOW"), (0.51, "BLOCK")]
+)
+def test_fallback_blocks_only_above_tau_mid(score, decision):
+    message = _message().model_copy(update={"tier1_score_toxic": score})
+
+    assert build_fallback_verdict(message, tau_mid=0.5).decision == decision
+
+
+def test_fallback_latency_is_never_negative():
+    future_us = int(time.time() * 1_000_000) + 60_000_000
+
+    verdict = build_fallback_verdict(_message(event_time_us=future_us), tau_mid=0.5)
 
     assert verdict.latency_ms == 0

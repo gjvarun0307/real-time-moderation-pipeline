@@ -7,8 +7,8 @@ from pydantic import ValidationError
 
 from adjudicator.client import AdjudicateOutcome
 from adjudicator.service import AdjudicatorService
-from common.config import AdjudicatorSettings
-from common.metrics import moderation_verdicts_total
+from common.config import AdjudicatorSettings, ClassifierSettings
+from common.metrics import adjudicator_dlq_total, moderation_verdicts_total
 from common.schemas import AdjudicateResponse, EscalateMessage, Verdict
 
 
@@ -42,6 +42,7 @@ class FakeProducer:
         self.stopped = False
         self.produced: list[Verdict] = []
         self.dlq: list[tuple[str, object]] = []
+        self.sent: list[str] = []
 
     async def start(self) -> None:
         self.started = True
@@ -51,9 +52,11 @@ class FakeProducer:
 
     async def produce_verdict(self, verdict: Verdict) -> None:
         self.produced.append(verdict)
+        self.sent.append("verdict")
 
     async def produce_dlq(self, reason: str, raw_payload) -> None:
         self.dlq.append((reason, raw_payload))
+        self.sent.append("dlq")
 
 
 class FakeOverflowFlag:
@@ -110,7 +113,9 @@ def _settings() -> AdjudicatorSettings:
 
 
 def _escalate_bytes(
-    post_uri: str = "at://did:plc:a/app.bsky.feed.post/1", source: str = "live"
+    post_uri: str = "at://did:plc:a/app.bsky.feed.post/1",
+    source: str = "live",
+    tier1_score_toxic: float = 0.5,
 ) -> bytes:
     message = EscalateMessage(
         id="01a01982-4c32-7782-9857-43f3fff3a7ec",
@@ -121,7 +126,7 @@ def _escalate_bytes(
         lang_predicted="en",
         lang_declared="en",
         lang_confidence=0.9,
-        tier1_score_toxic=0.5,
+        tier1_score_toxic=tier1_score_toxic,
         tier1_model_version="tier1-onnx-fake",
         source=source,
         event_time_us=1,
@@ -169,18 +174,78 @@ async def test_verdict_outcome_is_produced_and_committed():
     assert consumer.commits == 1
 
 
-async def test_dlq_outcome_is_produced_and_skips_verdict():
-    outcome = AdjudicateOutcome(
-        kind="dlq", reason="all_providers_failed", context={"provider": None}
-    )
-    service, consumer, producer, _flag, _client = _build([_escalate_bytes()], outcome)
+@pytest.mark.parametrize(
+    "reason",
+    ["all_providers_failed", "validation_failed_after_repair", "repair_call_failed"],
+)
+async def test_every_llm_failure_still_yields_a_verdict(reason):
+    store = FakeStore()
+    outcome = AdjudicateOutcome(kind="dlq", reason=reason)
+    service, consumer, producer, _flag, _client = _build([_escalate_bytes()], outcome, store)
+    counter = moderation_verdicts_total.labels(decision="ALLOW", tier="1", lang="en", source="live")
+    before = counter._value.get()
+    dlq_counter = adjudicator_dlq_total.labels(reason=reason)
+    dlq_before = dlq_counter._value.get()
 
     await service.run_consume_loop()
 
-    assert producer.produced == []
-    assert len(producer.dlq) == 1
-    assert producer.dlq[0][0] == "all_providers_failed"
+    assert [entry[0] for entry in producer.dlq] == [reason]
+    assert len(producer.produced) == 1
+    verdict = producer.produced[0]
+    assert (verdict.resolved_tier, verdict.decision, verdict.low_confidence) == (1, "ALLOW", True)
+    assert producer.sent == ["dlq", "verdict"]
+    assert store.inserted == [(verdict, "low_conf")]
+    assert counter._value.get() == before + 1
+    assert dlq_counter._value.get() == dlq_before + 1
     assert consumer.commits == 1
+
+
+async def test_fallback_block_is_saved_as_block():
+    store = FakeStore()
+    outcome = AdjudicateOutcome(kind="dlq", reason="all_providers_failed")
+    service, consumer, producer, _flag, _client = _build(
+        [_escalate_bytes(tier1_score_toxic=0.7)], outcome, store
+    )
+
+    await service.run_consume_loop()
+
+    assert producer.produced[0].decision == "BLOCK"
+    assert store.inserted == [(producer.produced[0], "block")]
+
+
+async def test_fallback_uses_the_configured_threshold():
+    outcome = AdjudicateOutcome(kind="dlq", reason="all_providers_failed")
+    service, _consumer, producer, _flag, _client = _build([_escalate_bytes()], outcome)
+    service._settings.tau_mid = 0.4
+
+    await service.run_consume_loop()
+
+    assert producer.produced[0].decision == "BLOCK"
+
+
+async def test_demo_fallback_is_published_and_counted_but_not_saved():
+    store = FakeStore()
+    outcome = AdjudicateOutcome(kind="dlq", reason="all_providers_failed")
+    service, consumer, producer, _flag, _client = _build(
+        [_escalate_bytes(source="demo")], outcome, store
+    )
+    counter = moderation_verdicts_total.labels(decision="ALLOW", tier="1", lang="en", source="demo")
+    before = counter._value.get()
+
+    await service.run_consume_loop()
+
+    assert len(producer.produced) == 1
+    assert store.inserted == [] and store.rolled_up == []
+    assert counter._value.get() == before + 1
+    assert consumer.commits == 1
+
+
+def test_tau_mid_default_matches_the_classifier():
+    assert (
+        AdjudicatorSettings.model_fields["tau_mid"].default
+        == ClassifierSettings.model_fields["tau_mid"].default
+        == 0.5
+    )
 
 
 async def test_malformed_record_is_skipped_without_committing_or_stopping_the_loop():

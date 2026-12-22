@@ -129,6 +129,9 @@ class AdjudicatorSettings(BaseSettings):
 
     # Share of ALLOW verdicts saved as full rows, in basis points.
     allow_sample_bps: int = 100
+    # Tier 1 toxic score above which a post is blocked when no LLM verdict is
+    # available. Must match ClassifierSettings.tau_mid.
+    tau_mid: float = 0.5
     # Deliberately small — this consumer is deliberately slow (spec §4.3).
     max_poll_records: int = 5
 
