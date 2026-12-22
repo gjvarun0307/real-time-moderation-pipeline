@@ -49,6 +49,9 @@ class IngestSettings(BaseSettings):
 
     fasttext_model_path: str | None = None
 
+    # Posts detected as any other language are counted and dropped.
+    supported_langs: list[str] = ["en", "es", "it", "tr"]
+
 
 class ClassifierSettings(BaseSettings):
     """Env-configured settings for classifier-service."""

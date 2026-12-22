@@ -6,6 +6,7 @@ from aiohttp import web
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from common.config import IngestSettings
+from common.logging import configure_logging
 from ingest.service import IngestService, build_service
 
 logger = structlog.get_logger()
@@ -51,6 +52,7 @@ async def run(settings: IngestSettings, http_port: int = 8000) -> None:
 
 
 def main() -> None:
+    configure_logging()
     uvloop.install()
     # required fields with no default (author_hash_salt) come from env
     # at runtime; mypy can't see that, hence the ignore here specifically

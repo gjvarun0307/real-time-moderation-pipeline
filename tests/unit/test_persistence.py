@@ -6,7 +6,9 @@
 # from spec §6, so that's what's covered.
 
 from classifier.persistence import persist_reason
+from common.determinism import deterministic_fraction
 from common.schemas import Verdict
+from ingest.message import hash_post_uri
 
 
 def _verdict(**overrides: object) -> Verdict:
@@ -64,3 +66,14 @@ def test_same_post_uri_always_takes_the_same_sampling_path():
     first = persist_reason(verdict, allow_sample_bps=5_000)
     second = persist_reason(verdict, allow_sample_bps=5_000)
     assert first == second
+
+
+def test_save_sampling_is_independent_of_ingest_sampling():
+    uris = [f"at://did:plc:x/app.bsky.feed.post/{i}" for i in range(200_000)]
+    admitted = [u for u in uris if deterministic_fraction(u) < 0.02]
+    saved = [
+        u
+        for u in admitted
+        if persist_reason(_verdict(post_uri=hash_post_uri(u, "s")), 100) == "sample"
+    ]
+    assert 0.005 < len(saved) / len(admitted) < 0.015

@@ -7,6 +7,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from adjudicator.service import AdjudicatorService, build_service
 from common.config import AdjudicatorSettings
+from common.logging import configure_logging
 
 logger = structlog.get_logger()
 
@@ -49,6 +50,7 @@ async def run(settings: AdjudicatorSettings, http_port: int = 8000) -> None:
 
 
 def main() -> None:
+    configure_logging()
     uvloop.install()
     # required fields with no default (groq_api_key/gemini_api_key) come
     # from env at runtime; mypy can't see that, hence the ignore here

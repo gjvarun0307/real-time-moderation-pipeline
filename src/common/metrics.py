@@ -26,6 +26,18 @@ ingest_lang_disagreement_total = Counter(
     ["declared", "predicted"],
 )
 
+ingest_lang_skipped_total = Counter(
+    "ingest_lang_skipped_total",
+    "Posts dropped because the detected language is unsupported",
+    ["lang"],
+)
+
+ingest_lang_supported_total = Counter(
+    "ingest_lang_supported_total",
+    "Posts in a supported language, counted before sampling",
+    ["lang"],
+)
+
 ingest_duplicates_total = Counter(
     "ingest_duplicates_total",
     "Events dropped as duplicates of a recently seen post",

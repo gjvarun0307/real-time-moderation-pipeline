@@ -80,7 +80,7 @@ class JetstreamSource(FirehoseSource):
                             # Malformed at the envelope level (not the nested
                             # commit/record, which ingest.filter handles)
                             ingest_dropped_total.labels(reason=SCHEMA_INVALID).inc()
-                            logger.warning("jetstream_malformed_frame", error=str(exc))
+                            logger.warning("jetstream_malformed_frame", error=type(exc).__name__)
                             continue
 
                         ingest_events_received_total.inc()

@@ -10,6 +10,7 @@ import asyncpg
 import structlog
 
 from common.config import RetentionSettings
+from common.logging import configure_logging
 
 logger = structlog.get_logger()
 
@@ -50,6 +51,7 @@ async def run_retention(settings: RetentionSettings) -> dict[str, str]:
 
 
 async def main() -> None:
+    configure_logging()
     # required fields with no default (database_url) come from env at
     # runtime; mypy can't see that, hence the ignore here specifically
     settings = RetentionSettings()  # type: ignore[call-arg]

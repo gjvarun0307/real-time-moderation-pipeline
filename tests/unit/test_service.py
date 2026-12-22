@@ -1,13 +1,18 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator
 
 import pytest
+import structlog
+from prometheus_client import REGISTRY
 
 from common.config import IngestSettings
+from common.logging import configure_logging
 from common.schemas import PostsRawMessage, RawEvent
 from ingest.backpressure import AdaptiveQueue
 from ingest.dedup import BloomDedup
 from ingest.firehose import FirehoseSource
+from ingest.message import hash_post_uri
 from ingest.service import IngestService
 
 
@@ -152,13 +157,85 @@ async def test_one_bad_event_does_not_stop_the_loop(monkeypatch):
 
     monkeypatch.setattr(service_module, "normalize", flaky_normalize)
 
-    events = [_valid_post_event(rkey="first"), _valid_post_event(rkey="second")]
+    events = [
+        _valid_post_event(rkey="first", text="first"),
+        _valid_post_event(rkey="second", text="second"),
+    ]
     service, _producer, queue = _build_service(events)
     await service.run_ingest_loop()
 
     # first event's handling raised and was swallowed; second still processed
     assert queue.queue.qsize() == 1
-    assert queue.queue.get_nowait().post_uri.endswith("/second")
+    assert queue.queue.get_nowait().text == "second"
+
+
+def _sample(name: str, **labels: str) -> float:
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+@pytest.mark.parametrize("lang", ["en", "es", "it", "tr"])
+async def test_supported_language_is_queued_and_counted(lang):
+    before = _sample("ingest_lang_supported_total", lang=lang)
+    service, _producer, queue = _build_service([_valid_post_event()], FakeIdentifier(lang=lang))
+    await service.run_ingest_loop()
+    assert queue.queue.qsize() == 1
+    assert _sample("ingest_lang_supported_total", lang=lang) == before + 1
+
+
+@pytest.mark.parametrize(("predicted", "label"), [("ja", "ja"), ("", "unknown")])
+async def test_unsupported_language_is_skipped_and_counted(predicted, label):
+    before = _sample("ingest_lang_skipped_total", lang=label)
+    service, _producer, queue = _build_service(
+        [_valid_post_event()], FakeIdentifier(lang=predicted)
+    )
+    await service.run_ingest_loop()
+    assert queue.queue.qsize() == 0
+    assert _sample("ingest_lang_skipped_total", lang=label) == before + 1
+
+
+async def test_skipped_post_still_counts_toward_language_disagreement():
+    labels = {"declared": "en", "predicted": "ja"}
+    before = _sample("ingest_lang_disagreement_total", **labels)
+    service, _producer, _queue = _build_service([_valid_post_event()], FakeIdentifier(lang="ja"))
+    await service.run_ingest_loop()
+    assert _sample("ingest_lang_disagreement_total", **labels) == before + 1
+
+
+async def test_queue_is_offered_raw_link_while_message_carries_hashed_one(monkeypatch):
+    service, _producer, queue = _build_service([_valid_post_event()])
+    offered: list[tuple[str, PostsRawMessage]] = []
+    monkeypatch.setattr(queue, "offer", lambda key, message: offered.append((key, message)))
+    await service.run_ingest_loop()
+
+    raw = "at://did:plc:abc123/app.bsky.feed.post/xyz"
+    [(key, message)] = offered
+    assert key == raw
+    assert message.post_uri == hash_post_uri(raw, "test-salt")
+
+
+async def test_handler_failure_log_leaks_no_post_data(monkeypatch, capsys):
+    import ingest.service as service_module
+
+    def broken_normalize(text: str) -> str:
+        raise ValueError(f"cannot normalise {text} from did:plc:abc123")
+
+    monkeypatch.setattr(service_module, "normalize", broken_normalize)
+    service, _producer, _queue = _build_service([_valid_post_event(text="private words")])
+
+    configure_logging()
+    try:
+        await service.run_ingest_loop()
+    finally:
+        structlog.reset_defaults()
+
+    output = capsys.readouterr().out
+    assert "did:" not in output
+    assert "private words" not in output
+    assert "app.bsky.feed.post" not in output
+    entry = json.loads(output)
+    assert entry["event"] == "ingest_event_handling_failed"
+    assert entry["exception"]["type"] == "ValueError"
+    assert "broken_normalize" in [f["function"] for f in entry["exception"]["frames"]]
 
 
 async def test_run_produce_loop_drains_queue_via_producer():

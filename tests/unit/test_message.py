@@ -1,6 +1,8 @@
+import hashlib
+
 from common.schemas import Commit, PostRecord, RawEvent
 from ingest.filter import Accepted
-from ingest.message import build_message, hash_author
+from ingest.message import build_message, hash_author, hash_post_uri
 
 
 def _accepted(text: str = "hello world", langs: list[str] | None = None) -> Accepted:
@@ -37,7 +39,14 @@ def test_hash_author_never_contains_raw_did():
     assert "did:plc:abc123" not in h
 
 
-def test_build_message_post_uri_matches_dedup_key_format():
+def test_hash_post_uri_is_prefixed_salted_and_truncated():
+    uri = "at://did:plc:abc123/app.bsky.feed.post/xyz789"
+    expected = "post:" + hashlib.sha256(("salt-value" + uri).encode("utf-8")).hexdigest()[:32]
+    assert hash_post_uri(uri, "salt-value") == expected
+    assert hash_post_uri(uri, "other-salt") != expected
+
+
+def test_build_message_post_uri_is_hashed():
     msg = build_message(
         event=_event(),
         accepted=_accepted(),
@@ -48,7 +57,10 @@ def test_build_message_post_uri_matches_dedup_key_format():
         lang_confidence=0.97,
         salt="test-salt",
     )
-    assert msg.post_uri == "at://did:plc:abc123/app.bsky.feed.post/xyz789"
+    assert "did:" not in msg.post_uri
+    assert msg.post_uri == hash_post_uri(
+        "at://did:plc:abc123/app.bsky.feed.post/xyz789", "test-salt"
+    )
 
 
 def test_build_message_fields_map_correctly():

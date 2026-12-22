@@ -14,6 +14,11 @@ def hash_author(did: str, salt: str) -> str:
     return hashlib.sha256((salt + did).encode("utf-8")).hexdigest()[:32]
 
 
+def hash_post_uri(uri: str, salt: str) -> str:
+    """Return a salted, fixed-length stand-in for a post link."""
+    return "post:" + hashlib.sha256((salt + uri).encode("utf-8")).hexdigest()[:32]
+
+
 def build_message(
     event: RawEvent,
     accepted: Accepted,
@@ -28,7 +33,7 @@ def build_message(
     commit, post = accepted.commit, accepted.post
     return PostsRawMessage(
         id=str(uuid7()),
-        post_uri=build_post_key(event.did, commit.collection, commit.rkey),
+        post_uri=hash_post_uri(build_post_key(event.did, commit.collection, commit.rkey), salt),
         author_hash=hash_author(event.did, salt),
         text=post.text,
         text_normalized=text_normalized,

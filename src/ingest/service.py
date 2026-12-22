@@ -2,6 +2,7 @@ import structlog
 
 from common.config import IngestSettings
 from common.langtags import canonicalize_langs
+from common.metrics import ingest_lang_skipped_total, ingest_lang_supported_total
 from common.normalization import normalize
 from common.schemas import PostsRawMessage, RawEvent
 from ingest.backpressure import AdaptiveQueue
@@ -53,7 +54,7 @@ class IngestService:
             try:
                 await self._handle_event(event)
             except Exception:
-                logger.exception("ingest_event_handling_failed", did=event.did)
+                logger.exception("ingest_event_handling_failed")
 
     async def run_produce_loop(self) -> None:
         while True:
@@ -80,6 +81,10 @@ class IngestService:
             text_normalized or result.post.text
         )
         record_disagreement(declared_canon, lang_predicted)
+        if lang_predicted not in self._settings.supported_langs:
+            ingest_lang_skipped_total.labels(lang=lang_predicted or "unknown").inc()
+            return
+        ingest_lang_supported_total.labels(lang=lang_predicted).inc()
 
         message = build_message(
             event=event,
