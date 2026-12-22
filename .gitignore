@@ -6,6 +6,7 @@ scripts/build_teacher_notebook.py
 scripts/build_student_notebook.py
 scripts/build_calibrate_export_notebook.py
 docs/guide/
+docs/superpowers/
 
 # managed folders
 .vscode
