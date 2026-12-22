@@ -1,3 +1,5 @@
+import pytest
+
 from classifier.budget_guard import BudgetDecision
 from classifier.decision import decide, resolve_thresholds
 from classifier.tier0.lexicon import Lexicon, LexiconEntry
@@ -16,6 +18,7 @@ def _message(
     text: str = "hello world this is a longer ordinary post",
     lang_predicted: str = "en",
     post_id: str = "msg-1",
+    source: str = "live",
 ) -> PostsRawMessage:
     return PostsRawMessage(
         id=post_id,
@@ -31,7 +34,7 @@ def _message(
         ingest_time_us=1_000_100,
         char_len=len(text),
         has_emoji=False,
-        source="live",
+        source=source,
     )
 
 
@@ -68,9 +71,11 @@ class FakeBudgetGuard:
         self._escalate = escalate
         self._overflow_active = overflow_active
         self.decide_calls: list[str] = []
+        self.forced: list[bool] = []
 
-    async def decide(self, post_id: str, now=None) -> BudgetDecision:
+    async def decide(self, post_id: str, now=None, *, force: bool = False) -> BudgetDecision:
         self.decide_calls.append(post_id)
+        self.forced.append(force)
         return BudgetDecision(
             escalate=self._escalate,
             budget_exhausted=False,
@@ -233,3 +238,20 @@ async def test_escalation_band_with_overflow_active_resolves_locally():
     assert result.resolved_tier == 1
     assert result.low_confidence is True
     assert result.escalation_sampled_out is True
+
+
+@pytest.mark.parametrize(("source", "forced"), [("demo", True), ("live", False), ("replay", False)])
+async def test_only_demo_posts_force_escalation(source, forced):
+    budget_guard = FakeBudgetGuard(escalate=True)
+
+    result = await decide(
+        _message(source=source),
+        lexicons={},
+        tier1=FakeTier1(toxic_score=0.5),
+        budget_guard=budget_guard,
+        settings=_settings(),
+    )
+
+    assert budget_guard.forced == [forced]
+    assert isinstance(result, EscalateMessage)
+    assert result.source == source

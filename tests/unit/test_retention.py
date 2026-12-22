@@ -24,6 +24,13 @@ def _settings(**overrides) -> RetentionSettings:
     return RetentionSettings(**defaults)
 
 
+def test_default_retention_windows():
+    settings = _settings()
+    assert settings.verdict_retention_days == 7
+    assert settings.replay_retention_days == 2
+    assert settings.rollup_retention_days == 30
+
+
 async def test_runs_all_three_deletes_with_configured_intervals(monkeypatch):
     fake_conn = FakeConnection()
 
@@ -34,23 +41,21 @@ async def test_runs_all_three_deletes_with_configured_intervals(monkeypatch):
     monkeypatch.setattr(retention_module.asyncpg, "connect", fake_connect)
 
     results = await run_retention(
-        _settings(sample_retention_days=30, replay_retention_days=7, rollup_retention_days=90)
+        _settings(verdict_retention_days=11, replay_retention_days=3, rollup_retention_days=40)
     )
 
-    assert set(results) == {"old_samples_deleted", "old_replay_deleted", "old_rollups_deleted"}
-    assert len(fake_conn.calls) == 3
-    cutoffs = [args[0] for _query, args in fake_conn.calls]
-    # bound as real datetime cutoffs computed in Python, not SQL-side
-    # `now() - $1` arithmetic — that shape left $1's type ambiguous to
-    # Postgres, which resolved it as timestamptz and made `now() - $1`
-    # an interval, breaking `decided_time < interval` (see
-    # CLAUDE.local.md's retention job incident).
+    assert set(results) == {"old_verdicts_deleted", "old_replay_deleted", "old_rollups_deleted"}
+    statements = [" ".join(query.split()) for query, _args in fake_conn.calls]
+    assert statements == [
+        "DELETE FROM verdicts WHERE decided_time < $1",
+        "DELETE FROM verdicts WHERE source = 'replay' AND decided_time < $1",
+        "DELETE FROM verdict_rollups WHERE bucket_minute < $1",
+    ]
+    # cutoffs are bound as datetimes computed in Python, so Postgres never
+    # has to infer the parameter's type from SQL-side date arithmetic
     now = datetime.now(UTC)
-    for query, _args in fake_conn.calls:
-        assert "now()" not in query
-        assert "::interval" not in query
-    expected_days = [30, 7, 90]
-    for cutoff, days in zip(cutoffs, expected_days, strict=True):
+    cutoffs = [args[0] for _query, args in fake_conn.calls]
+    for cutoff, days in zip(cutoffs, [11, 3, 40], strict=True):
         assert isinstance(cutoff, datetime)
         assert abs((now - timedelta(days=days)) - cutoff) < timedelta(seconds=5)
 

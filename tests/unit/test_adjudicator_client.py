@@ -41,6 +41,7 @@ def _settings(**overrides) -> AdjudicatorSettings:
         "groq_api_key": "k",
         "gemini_api_key": "k",
         "retry_max": 0,
+        "database_url": "postgresql://fake/db",
     }
     defaults.update(overrides)
     return AdjudicatorSettings(**defaults)

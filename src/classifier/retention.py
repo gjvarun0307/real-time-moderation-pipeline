@@ -14,9 +14,9 @@ from common.logging import configure_logging
 
 logger = structlog.get_logger()
 
-_DELETE_OLD_SAMPLES = """
+_DELETE_OLD_VERDICTS = """
 DELETE FROM verdicts
-WHERE persist_reason = 'sample' AND decided_time < $1
+WHERE decided_time < $1
 """
 
 _DELETE_OLD_REPLAY = """
@@ -36,8 +36,8 @@ async def run_retention(settings: RetentionSettings) -> dict[str, str]:
     conn = await asyncpg.connect(settings.database_url)
     try:
         return {
-            "old_samples_deleted": await conn.execute(
-                _DELETE_OLD_SAMPLES, now - timedelta(days=settings.sample_retention_days)
+            "old_verdicts_deleted": await conn.execute(
+                _DELETE_OLD_VERDICTS, now - timedelta(days=settings.verdict_retention_days)
             ),
             "old_replay_deleted": await conn.execute(
                 _DELETE_OLD_REPLAY, now - timedelta(days=settings.replay_retention_days)

@@ -7,7 +7,6 @@ import structlog
 from classifier.budget_guard import BudgetCounter, BudgetGuard
 from classifier.consumer import PostsConsumer
 from classifier.decision import decide
-from classifier.persistence import VerdictStore, persist_reason
 from classifier.producer import VerdictProducer
 from classifier.tier0.lexicon import Lexicon, load_lexicons
 from classifier.tier1.download import fetch_model_artifacts
@@ -15,18 +14,19 @@ from classifier.tier1.model import Tier1Model
 from common.config import ClassifierSettings
 from common.metrics import (
     classifier_consumer_lag,
-    classifier_persist_failures_total,
-    classifier_persisted_total,
-    classifier_rollup_writes_total,
     classifier_verdict_latency_seconds,
     classifier_verdicts_total,
+    postgres_database_bytes,
+    record_verdict,
 )
 from common.redis_flag import RedisFlag
 from common.schemas import EscalateMessage, PostsRawMessage
+from common.verdict_store import VerdictStore, save_verdict
 
 logger = structlog.get_logger()
 
 LAG_REPORT_INTERVAL_SECONDS = 10.0
+DB_SIZE_REPORT_INTERVAL_SECONDS = 3600.0
 
 
 class ClassifierService:
@@ -79,6 +79,14 @@ class ClassifierService:
             await asyncio.sleep(LAG_REPORT_INTERVAL_SECONDS)
             classifier_consumer_lag.set(await self._consumer.current_lag())
 
+    async def run_db_size_loop(self) -> None:
+        while True:
+            try:
+                postgres_database_bytes.set(await self._store.database_size_bytes())
+            except Exception:
+                logger.exception("classifier_db_size_query_failed")
+            await asyncio.sleep(DB_SIZE_REPORT_INTERVAL_SECONDS)
+
     async def _handle_record(self, raw_value: bytes) -> None:
         message = PostsRawMessage.model_validate(orjson.loads(raw_value))
         result = await decide(
@@ -98,21 +106,8 @@ class ClassifierService:
         classifier_verdicts_total.labels(decision=verdict.decision).inc()
         classifier_verdict_latency_seconds.observe(verdict.latency_ms / 1000)
 
-        reason = persist_reason(verdict, self._settings.allow_sample_bps)
-        try:
-            if reason is not None:
-                await self._store.insert_verdict(verdict, reason)
-                classifier_persisted_total.labels(persist_reason=reason).inc()
-            else:
-                await self._store.upsert_rollup(verdict)
-                classifier_rollup_writes_total.inc()
-        except Exception:
-            # a persistence failure here must not block the offset
-            # commit below, or the consumer never advances past this
-            # record. Route it to the DLQ instead of silently dropping it.
-            logger.exception("classifier_persist_failed", persist_reason=reason)
-            classifier_persist_failures_total.labels(persist_reason=reason or "rollup").inc()
-            await self._producer.produce_dlq("persist_failed", verdict.model_dump())
+        record_verdict(verdict)
+        await save_verdict(self._store, self._producer, verdict, self._settings.allow_sample_bps)
 
 
 def build_service(settings: ClassifierSettings) -> ClassifierService:

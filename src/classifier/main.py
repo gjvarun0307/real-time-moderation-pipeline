@@ -43,7 +43,11 @@ async def run(settings: ClassifierSettings, http_port: int = 8000) -> None:
     logger.info("classifier_service_started", http_port=http_port)
 
     try:
-        await asyncio.gather(service.run_consume_loop(), service.run_lag_reporter_loop())
+        await asyncio.gather(
+            service.run_consume_loop(),
+            service.run_lag_reporter_loop(),
+            service.run_db_size_loop(),
+        )
     finally:
         await service.stop()
         await runner.cleanup()

@@ -3,6 +3,8 @@
 
 from prometheus_client import Counter, Gauge, Histogram
 
+from common.schemas import Verdict
+
 ingest_reconnects_total = Counter(
     "ingest_reconnects_total",
     "Jetstream WebSocket reconnect attempts",
@@ -194,3 +196,32 @@ adjudicator_validation_repair_total = Counter(
     "Structured-output repair attempts, by outcome",
     ["outcome"],
 )
+
+moderation_verdicts_total = Counter(
+    "moderation_verdicts_total",
+    "Verdicts produced, by decision, tier, language and source",
+    ["decision", "tier", "lang", "source"],
+)
+
+moderation_verdict_latency_seconds = Histogram(
+    "moderation_verdict_latency_seconds",
+    "Time from event_time to decided_time, by tier and source",
+    ["tier", "source"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 3600),
+)
+
+postgres_database_bytes = Gauge(
+    "postgres_database_bytes",
+    "Size of the Postgres database",
+)
+
+
+def record_verdict(verdict: Verdict) -> None:
+    """Count one verdict and observe its latency."""
+    tier = str(verdict.resolved_tier)
+    moderation_verdicts_total.labels(
+        decision=verdict.decision, tier=tier, lang=verdict.lang_predicted, source=verdict.source
+    ).inc()
+    moderation_verdict_latency_seconds.labels(tier=tier, source=verdict.source).observe(
+        verdict.latency_ms / 1000
+    )

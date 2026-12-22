@@ -3,13 +3,18 @@ from types import SimpleNamespace
 
 import asyncpg
 import orjson
+import pytest
 
 from classifier import service as service_module
 from classifier.budget_guard import BudgetDecision
 from classifier.service import ClassifierService
 from classifier.tier1.model import Tier1Result
 from common.config import ClassifierSettings
-from common.metrics import classifier_persist_failures_total
+from common.metrics import (
+    classifier_persist_failures_total,
+    moderation_verdicts_total,
+    postgres_database_bytes,
+)
 from common.schemas import EscalateMessage, PostsRawMessage, Verdict
 
 
@@ -84,6 +89,9 @@ class FakeStore:
         if self._fail:
             raise asyncpg.PostgresError("database is full")
         self.rolled_up.append(verdict)
+
+    async def database_size_bytes(self) -> int:
+        return 0
 
 
 class FakeTier1:
@@ -297,3 +305,46 @@ async def test_start_and_stop_wire_through_to_all_collaborators():
     assert service.is_ready() is False
     assert consumer.stopped and producer.stopped and store.stopped
     assert budget_guard.closed
+
+
+async def test_each_verdict_is_recorded_once(monkeypatch):
+    monkeypatch.setattr(service_module, "decide", _fixed_result(_fixed_decision("BLOCK")))
+    service, *_ = _build([_post_bytes()])
+    counter = moderation_verdicts_total.labels(decision="BLOCK", tier="0", lang="en", source="live")
+    before = counter._value.get()
+
+    await service.run_consume_loop()
+
+    assert counter._value.get() == before + 1
+
+
+class _StopLoop(Exception):
+    pass
+
+
+async def test_db_size_loop_sets_the_gauge_and_survives_a_failed_query(monkeypatch):
+    service, _consumer, _producer, store, _ = _build([])
+    results = [1234, asyncpg.PostgresError("unreachable"), 5678]
+    observed: list[float] = []
+    sleeps: list[float] = []
+
+    async def database_size_bytes() -> int:
+        result = results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        observed.append(postgres_database_bytes._value.get())
+        if not results:
+            raise _StopLoop
+
+    store.database_size_bytes = database_size_bytes
+    monkeypatch.setattr(service_module.asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(_StopLoop):
+        await service.run_db_size_loop()
+
+    assert observed == [1234, 1234, 5678]
+    assert sleeps == [3600.0, 3600.0, 3600.0]

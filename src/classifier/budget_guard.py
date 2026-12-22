@@ -62,7 +62,13 @@ class BudgetGuard:
         self._daily_cap = daily_cap
         self._overflow_flag = overflow_flag
 
-    async def decide(self, post_id: str, now: datetime | None = None) -> BudgetDecision:
+    async def decide(
+        self, post_id: str, now: datetime | None = None, *, force: bool = False
+    ) -> BudgetDecision:
+        """Decide whether to escalate, counting it against the daily quota.
+
+        force skips sampling, not the overflow flag or the daily cap.
+        """
         now = now or datetime.now(UTC)
 
         if await self._overflow_flag.is_active():
@@ -73,7 +79,7 @@ class BudgetGuard:
             logger.warning("adjudicator_budget_exhausted", cap=self._daily_cap)
             return BudgetDecision(escalate=False, budget_exhausted=True)
 
-        if deterministic_fraction(post_id) * 10_000 >= self._sample_bps:
+        if not force and deterministic_fraction(post_id) * 10_000 >= self._sample_bps:
             return BudgetDecision(escalate=False, budget_exhausted=False)
 
         await self._counter.increment(now)

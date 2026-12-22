@@ -62,7 +62,7 @@ class PostsRawMessage(BaseModel):
     ingest_time_us: int
     char_len: int
     has_emoji: bool
-    source: Literal["live", "replay"]
+    source: Literal["live", "replay", "demo"]
     schema_version: int = 2
 
 
@@ -90,7 +90,7 @@ class Verdict(BaseModel):
     model_version: str
     prompt_version: str | None = None
     adjudicator_provider: str | None = None
-    source: Literal["live", "replay"]
+    source: Literal["live", "replay", "demo"]
     event_time_us: int
     decided_time_us: int
     latency_ms: int
@@ -117,7 +117,7 @@ class EscalateMessage(BaseModel):
     tier1_score_insult: float | None = None
     tier1_score_identity: float | None = None
     tier1_model_version: str
-    source: Literal["live", "replay"]
+    source: Literal["live", "replay", "demo"]
     event_time_us: int
     escalated_time_us: int
     schema_version: int = 1

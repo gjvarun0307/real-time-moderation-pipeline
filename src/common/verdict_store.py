@@ -1,9 +1,18 @@
 from datetime import UTC, datetime
+from typing import Any, Protocol
 
 import asyncpg
+import structlog
 
 from common.determinism import deterministic_fraction
+from common.metrics import (
+    classifier_persist_failures_total,
+    classifier_persisted_total,
+    classifier_rollup_writes_total,
+)
 from common.schemas import Verdict
+
+logger = structlog.get_logger()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS verdicts (
@@ -75,15 +84,21 @@ ON CONFLICT (bucket_minute, lang, decision, resolved_tier, source) DO UPDATE SET
 """
 
 
+class DlqProducer(Protocol):
+    async def produce_dlq(self, reason: str, raw_payload: Any) -> None: ...
+
+
 def persist_reason(verdict: Verdict, allow_sample_bps: int) -> str | None:
-    """Which full-row persistence reason applies, if any — spec §6's
-    selective-persistence rule. `None` means the verdict only ever
-    becomes a rollup increment, never a full row.
+    """Return why a verdict gets a full row, or None if it does not.
+
+    A demo verdict always gives None.
     """
-    if verdict.decision in ("BLOCK", "REVIEW"):
-        return "block"
+    if verdict.source == "demo":
+        return None
     if verdict.resolved_tier == 2:
         return "tier2"
+    if verdict.decision in ("BLOCK", "REVIEW"):
+        return "block"
     if verdict.low_confidence:
         return "low_conf"
     if deterministic_fraction(verdict.post_uri) * 10_000 < allow_sample_bps:
@@ -158,3 +173,34 @@ class VerdictStore:
                 verdict.latency_ms,
                 score_toxic,
             )
+
+    async def database_size_bytes(self) -> int:
+        if self._pool is None:
+            raise RuntimeError("VerdictStore.start() was never called")
+        async with self._pool.acquire() as conn:
+            return int(await conn.fetchval("SELECT pg_database_size(current_database())"))
+
+
+async def save_verdict(
+    store: VerdictStore, dlq: DlqProducer, verdict: Verdict, allow_sample_bps: int
+) -> None:
+    """Save a verdict as a full row or a rollup increment.
+
+    Demo verdicts are not saved. A failed database write is sent to the DLQ
+    instead of being raised.
+    """
+    if verdict.source == "demo":
+        return
+
+    reason = persist_reason(verdict, allow_sample_bps)
+    try:
+        if reason is not None:
+            await store.insert_verdict(verdict, reason)
+            classifier_persisted_total.labels(persist_reason=reason).inc()
+        else:
+            await store.upsert_rollup(verdict)
+            classifier_rollup_writes_total.inc()
+    except Exception:
+        logger.exception("verdict_persist_failed", persist_reason=reason)
+        classifier_persist_failures_total.labels(persist_reason=reason or "rollup").inc()
+        await dlq.produce_dlq("persist_failed", verdict.model_dump())

@@ -106,3 +106,27 @@ async def test_overflow_inactive_behaves_exactly_as_before():
 
     assert decision.escalate is True
     assert decision.overflow_active is False
+
+
+async def test_force_skips_sampling_but_not_cap():
+    under = FakeBudgetCounter(initial_count=0)
+    forced = await _guard(under, sample_bps=0, daily_cap=5).decide("x", now=_NOW, force=True)
+    assert forced.escalate is True
+    assert under.increment_calls == 1
+
+    full = FakeBudgetCounter(initial_count=5)
+    capped = await _guard(full, sample_bps=0, daily_cap=5).decide("x", now=_NOW, force=True)
+    assert capped.escalate is False
+    assert capped.budget_exhausted is True
+    assert full.increment_calls == 0
+
+
+async def test_force_still_respects_overflow():
+    counter = FakeBudgetCounter()
+    guard = _guard(counter, sample_bps=0, daily_cap=5, overflow_active=True)
+
+    decision = await guard.decide("x", now=_NOW, force=True)
+
+    assert decision.escalate is False
+    assert decision.overflow_active is True
+    assert counter.increment_calls == 0

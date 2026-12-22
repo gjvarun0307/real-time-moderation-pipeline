@@ -21,9 +21,11 @@ from common.metrics import (
     adjudicator_consumer_lag,
     adjudicator_dlq_total,
     adjudicator_overflow_active,
+    record_verdict,
 )
 from common.redis_flag import RedisFlag
 from common.schemas import EscalateMessage
+from common.verdict_store import VerdictStore, save_verdict
 
 logger = structlog.get_logger()
 
@@ -37,12 +39,14 @@ class AdjudicatorService:
         consumer: EscalateConsumer,
         producer: AdjudicatorProducer,
         overflow_flag: RedisFlag,
+        store: VerdictStore,
         client: AdjudicatorClient | None = None,
     ) -> None:
         self._settings = settings
         self._consumer = consumer
         self._producer = producer
         self._overflow_flag = overflow_flag
+        self._store = store
         # Pre-supplied in tests; built for real in start() otherwise —
         # aiohttp.ClientSession needs a running event loop at construction
         # time, same constraint as the aiokafka clients.
@@ -54,6 +58,7 @@ class AdjudicatorService:
     async def start(self) -> None:
         await self._consumer.start()
         await self._producer.start()
+        await self._store.start()
 
         if self._client is None:
             self._session = aiohttp.ClientSession()
@@ -97,6 +102,7 @@ class AdjudicatorService:
         self._ready = False
         await self._consumer.stop()
         await self._producer.stop()
+        await self._store.stop()
         if self._session is not None:
             await self._session.close()
         await self._overflow_flag.close()
@@ -148,6 +154,8 @@ class AdjudicatorService:
             prompt_version=self._prompt_builder.version,
         )
         await self._producer.produce_verdict(verdict)
+        record_verdict(verdict)
+        await save_verdict(self._store, self._producer, verdict, self._settings.allow_sample_bps)
 
 
 def build_service(settings: AdjudicatorSettings) -> AdjudicatorService:
@@ -165,4 +173,5 @@ def build_service(settings: AdjudicatorSettings) -> AdjudicatorService:
         overflow_flag=RedisFlag(
             settings.redis_url, settings.overflow_flag_key, settings.overflow_flag_ttl_seconds
         ),
+        store=VerdictStore(settings.database_url),
     )

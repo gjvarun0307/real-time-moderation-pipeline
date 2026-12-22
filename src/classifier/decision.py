@@ -165,7 +165,7 @@ async def decide(
     if p > thresholds.tau_hi:
         return _tier1_verdict(message, tier1_result, tier1.model_version, decision="BLOCK")
 
-    outcome = await budget_guard.decide(message.id)
+    outcome = await budget_guard.decide(message.id, force=message.source == "demo")
     if outcome.escalate:
         classifier_escalated_total.labels(lang=message.lang_predicted).inc()
         return _escalate_message(message, tier1_result, tier1.model_version)

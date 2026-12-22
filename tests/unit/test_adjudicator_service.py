@@ -1,10 +1,14 @@
 from types import SimpleNamespace
 
+import asyncpg
 import orjson
+import pytest
+from pydantic import ValidationError
 
 from adjudicator.client import AdjudicateOutcome
 from adjudicator.service import AdjudicatorService
 from common.config import AdjudicatorSettings
+from common.metrics import moderation_verdicts_total
 from common.schemas import AdjudicateResponse, EscalateMessage, Verdict
 
 
@@ -66,6 +70,29 @@ class FakeOverflowFlag:
         self.closed = True
 
 
+class FakeStore:
+    def __init__(self, fail: bool = False) -> None:
+        self.started = False
+        self.stopped = False
+        self.inserted: list[tuple[Verdict, str]] = []
+        self.rolled_up: list[Verdict] = []
+        self._fail = fail
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    async def insert_verdict(self, verdict: Verdict, reason: str) -> None:
+        if self._fail:
+            raise asyncpg.PostgresError("database is full")
+        self.inserted.append((verdict, reason))
+
+    async def upsert_rollup(self, verdict: Verdict) -> None:
+        self.rolled_up.append(verdict)
+
+
 class FakeAdjudicatorClient:
     def __init__(self, outcome: AdjudicateOutcome) -> None:
         self._outcome = outcome
@@ -77,10 +104,14 @@ class FakeAdjudicatorClient:
 
 
 def _settings() -> AdjudicatorSettings:
-    return AdjudicatorSettings(groq_api_key="k", gemini_api_key="k")
+    return AdjudicatorSettings(
+        groq_api_key="k", gemini_api_key="k", database_url="postgresql://fake/db"
+    )
 
 
-def _escalate_bytes(post_uri: str = "at://did:plc:a/app.bsky.feed.post/1") -> bytes:
+def _escalate_bytes(
+    post_uri: str = "at://did:plc:a/app.bsky.feed.post/1", source: str = "live"
+) -> bytes:
     message = EscalateMessage(
         id="01a01982-4c32-7782-9857-43f3fff3a7ec",
         post_uri=post_uri,
@@ -92,14 +123,14 @@ def _escalate_bytes(post_uri: str = "at://did:plc:a/app.bsky.feed.post/1") -> by
         lang_confidence=0.9,
         tier1_score_toxic=0.5,
         tier1_model_version="tier1-onnx-fake",
-        source="live",
+        source=source,
         event_time_us=1,
         escalated_time_us=2,
     )
     return orjson.dumps(message.model_dump())
 
 
-def _build(raw_values: list[bytes], outcome: AdjudicateOutcome):
+def _build(raw_values: list[bytes], outcome: AdjudicateOutcome, store: FakeStore | None = None):
     consumer = FakeConsumer(raw_values)
     producer = FakeProducer()
     overflow_flag = FakeOverflowFlag()
@@ -109,6 +140,7 @@ def _build(raw_values: list[bytes], outcome: AdjudicateOutcome):
         consumer=consumer,
         producer=producer,
         overflow_flag=overflow_flag,
+        store=store or FakeStore(),
         client=client,
     )
     return service, consumer, producer, overflow_flag, client
@@ -167,13 +199,77 @@ async def test_malformed_record_is_skipped_without_committing_or_stopping_the_lo
 
 async def test_start_and_stop_wire_through_to_all_collaborators():
     outcome = AdjudicateOutcome(kind="dlq", reason="unused")
-    service, consumer, producer, overflow_flag, _client = _build([], outcome)
+    store = FakeStore()
+    service, consumer, producer, overflow_flag, _client = _build([], outcome, store)
 
     await service.start()
     assert service.is_ready() is True
-    assert consumer.started and producer.started
+    assert consumer.started and producer.started and store.started
 
     await service.stop()
     assert service.is_ready() is False
-    assert consumer.stopped and producer.stopped
+    assert consumer.stopped and producer.stopped and store.stopped
     assert overflow_flag.closed is True
+
+
+def _verdict_outcome(decision: str = "BLOCK") -> AdjudicateOutcome:
+    response = AdjudicateResponse(
+        decision=decision,
+        score_toxic=0.9,
+        score_severe=0.5,
+        score_obscene=0.1,
+        score_threat=0.7,
+        score_insult=0.3,
+        score_identity=0.1,
+        rationale="r",
+    )
+    return AdjudicateOutcome(kind="verdict", response=response, provider="groq")
+
+
+async def test_adjudicator_saves_its_verdict():
+    store = FakeStore()
+    service, consumer, producer, _flag, _client = _build(
+        [_escalate_bytes()], _verdict_outcome(), store
+    )
+    counter = moderation_verdicts_total.labels(decision="BLOCK", tier="2", lang="en", source="live")
+    before = counter._value.get()
+
+    await service.run_consume_loop()
+
+    assert store.inserted == [(producer.produced[0], "tier2")]
+    assert counter._value.get() == before + 1
+    assert consumer.commits == 1
+
+
+async def test_adjudicator_failed_save_goes_to_dlq_and_commits():
+    service, consumer, producer, _flag, _client = _build(
+        [_escalate_bytes()], _verdict_outcome(), FakeStore(fail=True)
+    )
+
+    await service.run_consume_loop()
+
+    assert producer.dlq[0][0] == "persist_failed"
+    assert consumer.commits == 1
+
+
+async def test_adjudicator_counts_but_does_not_save_demo_verdicts():
+    store = FakeStore()
+    service, consumer, producer, _flag, _client = _build(
+        [_escalate_bytes(source="demo")], _verdict_outcome(), store
+    )
+    counter = moderation_verdicts_total.labels(decision="BLOCK", tier="2", lang="en", source="demo")
+    before = counter._value.get()
+
+    await service.run_consume_loop()
+
+    assert len(producer.produced) == 1
+    assert store.inserted == [] and store.rolled_up == []
+    assert counter._value.get() == before + 1
+    assert consumer.commits == 1
+
+
+def test_database_url_is_required_and_sample_rate_defaults(monkeypatch):
+    monkeypatch.delenv("ADJUDICATOR_DATABASE_URL", raising=False)
+    with pytest.raises(ValidationError):
+        AdjudicatorSettings(groq_api_key="k", gemini_api_key="k", _env_file=None)
+    assert _settings().allow_sample_bps == 100
