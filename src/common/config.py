@@ -94,8 +94,11 @@ class ClassifierSettings(BaseSettings):
     # Budget guard. Redis service name matches infra/k8s/base/redis/service.yaml.
     redis_url: str = "redis://redis:6379/0"
     budget_key_prefix: str = "classifier:budget"
-    adjudication_sample_bps: int = 87  # docs/BUDGET.md — Groq quota, 20% margin
-    adjudication_daily_cap: int = 800  # same quota basis, hard backstop
+    # Share of uncertain-band posts escalated, in basis points. To be
+    # recalculated from live measurements; the daily cap bounds spend.
+    adjudication_sample_bps: int = 87
+    # Gemini's 500 requests/day less a 20% margin, see docs/BUDGET.md.
+    adjudication_daily_cap: int = 400
 
     # Overflow flag — written by adjudicator-service when its
     # moderation.escalate consumer lag exceeds a threshold, read here to
@@ -139,24 +142,32 @@ class AdjudicatorSettings(BaseSettings):
     # behavior is observed.
     overflow_lag_threshold: int = 200
 
-    prompt_path: str = "prompts/adjudicate_v1.txt"
+    prompt_path: str = "prompts/adjudicate_v2.txt"
 
-    # Groq (primary). docs/BUDGET.md: 30 RPM / 1,000 RPD / 8K TPM / 200K TPD.
-    groq_base_url: str = "https://api.groq.com/openai/v1/chat/completions"
-    groq_model: str = "openai/gpt-oss-20b"
-    groq_rpm: int = 30
-    groq_timeout_seconds: float = 15.0
-    # No default on purpose — must come from env, never hardcoded.
-    groq_api_key: str
-
-    # Gemini (failover only, not additive steady-state capacity).
-    # docs/BUDGET.md: 15 RPM / 250K TPM / 500 RPD.
+    # Gemini (main provider). Limits: requests and tokens per minute and per
+    # day; None means no published limit. See docs/BUDGET.md.
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/models"
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_rpm: int = 15
+    gemini_rpd: int = 500
+    gemini_tpm: int = 250_000
+    gemini_tpd: int | None = None
+    gemini_tokens_per_call: int = 900  # estimate, prompt plus completion
     gemini_timeout_seconds: float = 15.0
     # No default on purpose — must come from env, never hardcoded.
     gemini_api_key: str
+
+    # Groq (backup).
+    groq_base_url: str = "https://api.groq.com/openai/v1/chat/completions"
+    groq_model: str = "openai/gpt-oss-20b"
+    groq_rpm: int = 10
+    groq_rpd: int = 100
+    groq_tpm: int = 8_000
+    groq_tpd: int | None = 200_000
+    groq_tokens_per_call: int = 900  # estimate, prompt plus completion
+    groq_timeout_seconds: float = 15.0
+    # No default on purpose — must come from env, never hardcoded.
+    groq_api_key: str
 
     # Circuit breaker (spec §4.3): 5 failures -> open 30s -> half-open probe.
     circuit_failure_threshold: int = 5

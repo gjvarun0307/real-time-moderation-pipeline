@@ -4,6 +4,7 @@ import aiohttp
 import pytest
 
 from adjudicator.providers.base import (
+    ProviderBadResponse,
     ProviderClientError,
     ProviderRateLimited,
     ProviderServerError,
@@ -136,13 +137,33 @@ async def test_gemini_parses_success_response():
     assert result.usage.completion_tokens == 8
 
 
-async def test_gemini_url_includes_model_and_api_key():
+async def test_gemini_key_is_sent_in_a_header():
     session = FakeClientSession(FakeResponse(200, _GEMINI_SUCCESS_BODY))
     provider = GeminiProvider(session, api_key="secret", model="my-model", base_url="https://gemini.x")
 
     await provider.complete(prompt="p", timeout=5.0)
 
-    assert session.last_url == "https://gemini.x/my-model:generateContent?key=secret"
+    assert session.last_url == "https://gemini.x/my-model:generateContent"
+    assert "secret" not in session.last_url
+    assert session.last_kwargs["headers"]["x-goog-api-key"] == "secret"
+
+
+async def test_gemini_counts_thinking_tokens():
+    body = {
+        **_GEMINI_SUCCESS_BODY,
+        "usageMetadata": {
+            "promptTokenCount": 20,
+            "candidatesTokenCount": 8,
+            "thoughtsTokenCount": 30,
+        },
+    }
+    session = FakeClientSession(FakeResponse(200, body))
+    provider = GeminiProvider(session, api_key="k", model="m", base_url="https://x")
+
+    result = await provider.complete(prompt="p", timeout=5.0)
+
+    assert result.usage.prompt_tokens == 20
+    assert result.usage.completion_tokens == 38
 
 
 async def test_gemini_pins_accept_encoding_to_avoid_brotli():
@@ -168,3 +189,77 @@ async def test_gemini_500_raises_server_error():
 
     with pytest.raises(ProviderServerError):
         await provider.complete(prompt="p", timeout=5.0)
+
+
+# --- Replies with no usable text ---
+
+_SECRET = "private post words"
+
+
+class RawResponse(FakeResponse):
+    def __init__(self, body: str) -> None:
+        super().__init__(200)
+        self._body = body
+
+    async def text(self) -> str:
+        return self._body
+
+    async def json(self) -> dict:
+        return json.loads(self._body)
+
+
+def _gemini_reply(candidate: object) -> str:
+    return json.dumps({"candidates": [candidate], "echo": _SECRET})
+
+
+def _groq_reply(choice: object) -> str:
+    return json.dumps({"choices": [choice], "echo": _SECRET})
+
+
+_GEMINI_BAD_BODIES = {
+    "blocked": json.dumps({"promptFeedback": {"blockReason": "SAFETY"}, "echo": _SECRET}),
+    "not-json": f"<html>{_SECRET}",
+    "empty-body": "",
+    "not-an-object": json.dumps([_SECRET]),
+    "no-candidates": json.dumps({"candidates": [], "echo": _SECRET}),
+    "null-candidates": json.dumps({"candidates": None, "echo": _SECRET}),
+    "null-candidate": _gemini_reply(None),
+    "no-content": _gemini_reply({"finishReason": "SAFETY"}),
+    "no-parts": _gemini_reply({"content": {"role": "model"}}),
+    "empty-parts": _gemini_reply({"content": {"parts": []}}),
+    "no-text": _gemini_reply({"content": {"parts": [{}]}}),
+    "null-text": _gemini_reply({"content": {"parts": [{"text": None}]}}),
+    "empty-text": _gemini_reply({"content": {"parts": [{"text": ""}]}}),
+}
+
+_GROQ_BAD_BODIES = {
+    "blocked": json.dumps({"error": {"message": _SECRET}}),
+    "not-json": f"<html>{_SECRET}",
+    "empty-body": "",
+    "not-an-object": json.dumps([_SECRET]),
+    "no-choices": json.dumps({"choices": [], "echo": _SECRET}),
+    "null-choice": _groq_reply(None),
+    "no-message": _groq_reply({"finish_reason": "content_filter"}),
+    "no-content": _groq_reply({"message": {"role": "assistant"}}),
+    "null-content": _groq_reply({"message": {"content": None}}),
+    "empty-content": _groq_reply({"message": {"content": ""}}),
+}
+
+
+@pytest.mark.parametrize(
+    "provider_class,body",
+    [
+        pytest.param(cls, body, id=f"{cls.name}-{case}")
+        for cls, bodies in ((GeminiProvider, _GEMINI_BAD_BODIES), (GroqProvider, _GROQ_BAD_BODIES))
+        for case, body in bodies.items()
+    ],
+)
+async def test_reply_without_usable_text_is_a_bad_response(provider_class, body):
+    session = FakeClientSession(RawResponse(body))
+    provider = provider_class(session, api_key="k", model="m", base_url="https://x")
+
+    with pytest.raises(ProviderBadResponse) as raised:
+        await provider.complete(prompt=_SECRET, timeout=5.0)
+
+    assert _SECRET not in str(raised.value)
+    assert "SAFETY" not in str(raised.value)

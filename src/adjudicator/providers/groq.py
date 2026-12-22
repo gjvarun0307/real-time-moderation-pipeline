@@ -5,9 +5,12 @@ import aiohttp
 
 from adjudicator.providers.base import (
     AdjudicationUsage,
+    ProviderBadResponse,
     ProviderResult,
     ProviderServerError,
+    parse_json_body,
     raise_for_status,
+    require_text,
 )
 
 
@@ -46,12 +49,15 @@ class GroqProvider:
             ) as response:
                 text = await response.text()
                 raise_for_status(response.status, text)
-                data = await response.json()
         except (TimeoutError, aiohttp.ClientError) as exc:
             raise ProviderServerError(str(exc)) from exc
+        except UnicodeDecodeError:
+            raise ProviderBadResponse("reply body is not readable text") from None
 
-        content = data["choices"][0]["message"]["content"]
-        usage = data.get("usage", {})
+        data = parse_json_body(text)
+        content = require_text(data, ("choices", 0, "message", "content"))
+        assert isinstance(data, dict)
+        usage = data.get("usage") or {}
         return ProviderResult(
             raw_text=content,
             usage=AdjudicationUsage(

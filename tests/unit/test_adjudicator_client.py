@@ -1,16 +1,21 @@
 import time
 from pathlib import Path
 
-from adjudicator.circuit_breaker import CircuitBreaker
+import pytest
+
+from adjudicator.circuit_breaker import CircuitBreaker, CircuitState
 from adjudicator.client import AdjudicatorClient
 from adjudicator.prompt import PromptBuilder
 from adjudicator.providers.base import (
     AdjudicationUsage,
+    ProviderBadResponse,
+    ProviderClientError,
     ProviderResult,
     ProviderServerError,
 )
 from adjudicator.token_bucket import TokenBucket
 from common.config import AdjudicatorSettings
+from common.metrics import adjudicator_requests_total
 from common.schemas import EscalateMessage
 
 _VALID_JSON = (
@@ -163,3 +168,103 @@ async def test_open_circuit_skips_provider_without_calling_it(tmp_path):
     assert outcome.kind == "verdict"
     assert outcome.provider == "gemini"
     assert groq.calls == []  # never called — breaker skipped it
+
+
+class RecordingBucket:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+
+    async def acquire(self) -> None:
+        self._events.append("acquire")
+
+
+class RecordingProvider(FakeProvider):
+    def __init__(self, name: str, results: list, events: list[str]):
+        super().__init__(name, results)
+        self._events = events
+
+    async def complete(self, *, prompt: str, timeout: float) -> ProviderResult:
+        self._events.append("call")
+        return await super().complete(prompt=prompt, timeout=timeout)
+
+
+async def test_each_retry_and_repair_waits_for_the_bucket(tmp_path):
+    events: list[str] = []
+    provider = RecordingProvider(
+        "gemini",
+        [ProviderServerError("down"), ProviderServerError("down"), "not json", _VALID_JSON],
+        events,
+    )
+    client = AdjudicatorClient(
+        providers=[provider],
+        breakers={"gemini": CircuitBreaker(failure_threshold=5, open_seconds=30.0)},
+        buckets={"gemini": RecordingBucket(events)},
+        prompt_builder=_prompt_builder(tmp_path),
+        settings=_settings(retry_max=2, retry_base_delay_seconds=0.0),
+    )
+
+    outcome = await client.adjudicate(_message())
+
+    assert outcome.kind == "verdict"
+    assert events == ["acquire", "call"] * 4
+
+
+async def test_bad_response_fails_over_without_retrying_or_charging_the_breaker(tmp_path):
+    gemini = FakeProvider("gemini", [ProviderBadResponse("no candidates")])
+    groq = FakeProvider("groq", [_VALID_JSON])
+    client = _client([gemini, groq], tmp_path, retry_max=2)
+    breaker = CircuitBreaker(failure_threshold=1, open_seconds=30.0)
+    client._breakers["gemini"] = breaker
+    counter = adjudicator_requests_total.labels(provider="gemini", outcome="bad_response")
+    before = counter._value.get()
+
+    outcome = await client.adjudicate(_message())
+
+    assert outcome.kind == "verdict"
+    assert outcome.provider == "groq"
+    assert len(gemini.calls) == 1
+    assert breaker.state == CircuitState.CLOSED
+    assert counter._value.get() == before + 1
+
+
+async def test_bad_response_from_every_provider_goes_to_dlq(tmp_path):
+    gemini = FakeProvider("gemini", [ProviderBadResponse("no candidates")])
+    groq = FakeProvider("groq", [ProviderBadResponse("no choices")])
+    client = _client([gemini, groq], tmp_path)
+
+    outcome = await client.adjudicate(_message())
+
+    assert outcome.kind == "dlq"
+    assert outcome.reason == "all_providers_failed"
+
+
+async def test_bad_response_to_the_repair_call_goes_to_dlq(tmp_path):
+    gemini = FakeProvider("gemini", ["not json", ProviderBadResponse("no candidates")])
+    client = _client([gemini], tmp_path)
+
+    outcome = await client.adjudicate(_message())
+
+    assert outcome.kind == "dlq"
+    assert outcome.reason == "repair_call_failed"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ProviderClientError("400"), ProviderBadResponse("no candidates"), KeyError("boom")],
+    ids=["client-error", "bad-response", "unexpected"],
+)
+async def test_half_open_probe_is_released_after_an_unjudged_attempt(tmp_path, failure):
+    gemini = FakeProvider("gemini", [failure])
+    client = _client([gemini], tmp_path)
+    breaker = CircuitBreaker(failure_threshold=1, open_seconds=0.0)
+    breaker.record_failure(now=time.monotonic())
+    client._breakers["gemini"] = breaker
+
+    if isinstance(failure, KeyError):
+        with pytest.raises(KeyError):
+            await client.adjudicate(_message())
+    else:
+        await client.adjudicate(_message())
+
+    assert gemini.calls  # the probe was made
+    assert breaker.allow_request(time.monotonic()) is True

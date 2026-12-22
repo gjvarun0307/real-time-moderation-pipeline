@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 from classifier.budget_guard import BudgetGuard
+from common.metrics import adjudicator_daily_budget_used_ratio
 
 _NOW = datetime(2026, 8, 24, tzinfo=UTC)
 
@@ -130,3 +131,29 @@ async def test_force_still_respects_overflow():
     assert decision.escalate is False
     assert decision.overflow_active is True
     assert counter.increment_calls == 0
+
+
+async def test_reading_the_counter_reports_the_share_of_budget_used():
+    adjudicator_daily_budget_used_ratio.set(0)
+    guard = _guard(FakeBudgetCounter(initial_count=50), sample_bps=0, daily_cap=200)
+
+    await guard.decide("x", now=_NOW)
+
+    assert adjudicator_daily_budget_used_ratio._value.get() == 0.25
+
+
+async def test_incrementing_the_counter_updates_the_share_of_budget_used():
+    guard = _guard(FakeBudgetCounter(initial_count=50), sample_bps=10_000, daily_cap=200)
+
+    await guard.decide("x", now=_NOW)
+
+    assert adjudicator_daily_budget_used_ratio._value.get() == 51 / 200
+
+
+async def test_zero_cap_reports_the_budget_as_used_up():
+    guard = _guard(FakeBudgetCounter(), sample_bps=10_000, daily_cap=0)
+
+    decision = await guard.decide("x", now=_NOW)
+
+    assert decision.budget_exhausted is True
+    assert adjudicator_daily_budget_used_ratio._value.get() == 1.0

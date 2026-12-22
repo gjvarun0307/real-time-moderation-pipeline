@@ -42,6 +42,11 @@ class CircuitBreaker:
         self._probe_in_flight = True
         return True
 
+    def release_probe(self) -> None:
+        """Frees the half-open probe slot without judging the provider's
+        health. Safe to call after any attempt."""
+        self._probe_in_flight = False
+
     def record_success(self) -> None:
         self._state = CircuitState.CLOSED
         self._consecutive_failures = 0

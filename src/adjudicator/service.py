@@ -23,6 +23,7 @@ from common.metrics import (
     adjudicator_overflow_active,
     record_verdict,
 )
+from common.quota import calls_per_minute
 from common.redis_flag import RedisFlag
 from common.schemas import EscalateMessage
 from common.verdict_store import VerdictStore, save_verdict
@@ -63,17 +64,17 @@ class AdjudicatorService:
         if self._client is None:
             self._session = aiohttp.ClientSession()
             providers: list[AdjudicationProvider] = [
-                GroqProvider(
-                    self._session,
-                    self._settings.groq_api_key,
-                    self._settings.groq_model,
-                    self._settings.groq_base_url,
-                ),
                 GeminiProvider(
                     self._session,
                     self._settings.gemini_api_key,
                     self._settings.gemini_model,
                     self._settings.gemini_base_url,
+                ),
+                GroqProvider(
+                    self._session,
+                    self._settings.groq_api_key,
+                    self._settings.groq_model,
+                    self._settings.groq_base_url,
                 ),
             ]
             breakers = {
@@ -82,11 +83,19 @@ class AdjudicatorService:
                 )
                 for p in providers
             }
-            groq_refill_per_second = (self._settings.groq_rpm * 0.8) / 60
-            gemini_refill_per_second = (self._settings.gemini_rpm * 0.8) / 60
+            gemini_per_minute = calls_per_minute(
+                self._settings.gemini_rpm,
+                self._settings.gemini_tpm,
+                self._settings.gemini_tokens_per_call,
+            )
+            groq_per_minute = calls_per_minute(
+                self._settings.groq_rpm,
+                self._settings.groq_tpm,
+                self._settings.groq_tokens_per_call,
+            )
             buckets = {
-                "groq": TokenBucket(capacity=1, refill_per_second=groq_refill_per_second),
-                "gemini": TokenBucket(capacity=1, refill_per_second=gemini_refill_per_second),
+                "gemini": TokenBucket(capacity=1, refill_per_second=gemini_per_minute / 60),
+                "groq": TokenBucket(capacity=1, refill_per_second=groq_per_minute / 60),
             }
             self._client = AdjudicatorClient(
                 providers=providers,

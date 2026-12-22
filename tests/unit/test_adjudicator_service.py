@@ -268,6 +268,38 @@ async def test_adjudicator_counts_but_does_not_save_demo_verdicts():
     assert consumer.commits == 1
 
 
+async def _start_with_real_client() -> AdjudicatorService:
+    service = AdjudicatorService(
+        settings=_settings(),
+        consumer=FakeConsumer([]),
+        producer=FakeProducer(),
+        overflow_flag=FakeOverflowFlag(),
+        store=FakeStore(),
+    )
+    await service.start()
+    return service
+
+
+async def test_gemini_is_tried_first():
+    service = await _start_with_real_client()
+
+    assert [p.name for p in service._client._providers] == ["gemini", "groq"]
+
+    await service.stop()
+
+
+async def test_each_provider_is_paced_by_its_own_limits():
+    service = await _start_with_real_client()
+    buckets = service._client._buckets
+
+    # Gemini is bound by 15 requests/minute, Groq by 8K tokens/minute.
+    assert buckets["gemini"]._refill_per_second == pytest.approx(12.0 / 60)
+    assert buckets["groq"]._refill_per_second == pytest.approx(8_000 / 900 * 0.8 / 60)
+    assert [buckets[name]._capacity for name in ("gemini", "groq")] == [1, 1]
+
+    await service.stop()
+
+
 def test_database_url_is_required_and_sample_rate_defaults(monkeypatch):
     monkeypatch.delenv("ADJUDICATOR_DATABASE_URL", raising=False)
     with pytest.raises(ValidationError):

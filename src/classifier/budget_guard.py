@@ -9,7 +9,7 @@ import redis.asyncio as redis
 import structlog
 
 from common.determinism import deterministic_fraction
-from common.metrics import adjudicator_budget_exhausted_total
+from common.metrics import adjudicator_budget_exhausted_total, adjudicator_daily_budget_used_ratio
 from common.redis_flag import RedisFlag
 
 logger = structlog.get_logger()
@@ -74,7 +74,9 @@ class BudgetGuard:
         if await self._overflow_flag.is_active():
             return BudgetDecision(escalate=False, budget_exhausted=False, overflow_active=True)
 
-        if await self._counter.current_count(now) >= self._daily_cap:
+        count = await self._counter.current_count(now)
+        self._report_budget_used(count)
+        if count >= self._daily_cap:
             adjudicator_budget_exhausted_total.inc()
             logger.warning("adjudicator_budget_exhausted", cap=self._daily_cap)
             return BudgetDecision(escalate=False, budget_exhausted=True)
@@ -82,8 +84,12 @@ class BudgetGuard:
         if not force and deterministic_fraction(post_id) * 10_000 >= self._sample_bps:
             return BudgetDecision(escalate=False, budget_exhausted=False)
 
-        await self._counter.increment(now)
+        self._report_budget_used(await self._counter.increment(now))
         return BudgetDecision(escalate=True, budget_exhausted=False)
+
+    def _report_budget_used(self, count: int) -> None:
+        used = count / self._daily_cap if self._daily_cap > 0 else 1.0
+        adjudicator_daily_budget_used_ratio.set(used)
 
     async def close(self) -> None:
         await self._counter.close()

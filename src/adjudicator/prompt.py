@@ -5,7 +5,7 @@ from pathlib import Path
 
 from common.schemas import EscalateMessage
 
-PROMPT_VERSION = "adjudicate_v1"
+PROMPT_VERSION = "adjudicate_v2"
 
 
 class PromptBuilder:

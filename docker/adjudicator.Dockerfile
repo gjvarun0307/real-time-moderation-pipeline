@@ -27,7 +27,7 @@ COPY --from=builder /venv /venv
 
 ENV PATH="/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    ADJUDICATOR_PROMPT_PATH=/app/prompts/adjudicate_v1.txt
+    ADJUDICATOR_PROMPT_PATH=/app/prompts/adjudicate_v2.txt
 
 WORKDIR /app
 COPY --chown=app:app prompts/ /app/prompts/

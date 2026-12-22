@@ -5,6 +5,8 @@ implements.
 from dataclasses import dataclass
 from typing import Protocol
 
+import orjson
+
 
 class ProviderError(Exception):
     """Base for every error a provider adapter can raise."""
@@ -24,6 +26,11 @@ class ProviderServerError(ProviderError):
     circuit breaker."""
 
 
+class ProviderBadResponse(ProviderError):
+    """The provider answered, but with no usable text. Not retried and not
+    counted against the circuit breaker."""
+
+
 @dataclass(frozen=True)
 class AdjudicationUsage:
     prompt_tokens: int
@@ -40,6 +47,35 @@ class AdjudicationProvider(Protocol):
     name: str
 
     async def complete(self, *, prompt: str, timeout: float) -> ProviderResult: ...
+
+
+def parse_json_body(body: str) -> object:
+    """Decodes a reply body, raising ProviderBadResponse if it is not JSON."""
+    try:
+        return orjson.loads(body)
+    except orjson.JSONDecodeError:
+        # Not chained: the decode error carries the body.
+        raise ProviderBadResponse("reply body is not valid JSON") from None
+
+
+def require_text(data: object, path: tuple[str | int, ...]) -> str:
+    """Returns the non-empty string at path, a chain of dict keys and list
+    indexes, raising ProviderBadResponse that names the first missing step."""
+    node = data
+    for depth, step in enumerate(path, start=1):
+        if isinstance(step, str) and isinstance(node, dict):
+            node = node.get(step)
+        elif isinstance(step, int) and isinstance(node, list) and step < len(node):
+            node = node[step]
+        else:
+            node = None
+        if not node:
+            missing = ".".join(str(part) for part in path[:depth])
+            raise ProviderBadResponse(f"reply has no {missing}")
+    if not isinstance(node, str):
+        missing = ".".join(str(part) for part in path)
+        raise ProviderBadResponse(f"reply has no text at {missing}")
+    return node
 
 
 def raise_for_status(status: int, body: str) -> None:

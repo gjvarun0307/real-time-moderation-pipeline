@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from adjudicator.prompt import PROMPT_VERSION, PromptBuilder
+from common.config import AdjudicatorSettings
 from common.schemas import EscalateMessage
 
 _TEMPLATE = "lang={lang} text={text} score={tier1_score_toxic} literal={{not a slot}}"
@@ -42,7 +43,7 @@ def test_version_matches_constant(tmp_path: Path):
     template_path.write_text(_TEMPLATE, encoding="utf-8")
     builder = PromptBuilder(template_path)
 
-    assert builder.version == PROMPT_VERSION == "adjudicate_v1"
+    assert builder.version == PROMPT_VERSION == "adjudicate_v2"
 
 
 def test_build_repair_includes_base_prompt_and_error_context(tmp_path: Path):
@@ -59,7 +60,7 @@ def test_build_repair_includes_base_prompt_and_error_context(tmp_path: Path):
 
 def test_real_template_file_renders_without_error():
     real_path = (
-        Path(__file__).resolve().parents[2] / "prompts" / "adjudicate_v1.txt"
+        Path(__file__).resolve().parents[2] / "prompts" / "adjudicate_v2.txt"
     )
     builder = PromptBuilder(real_path)
 
@@ -67,3 +68,10 @@ def test_real_template_file_renders_without_error():
 
     assert "hello world" in prompt
     assert '"decision"' in prompt
+    assert "<ADD" not in prompt
+
+
+def test_default_prompt_path_is_the_current_version():
+    prompt_path = AdjudicatorSettings.model_fields["prompt_path"].default
+
+    assert prompt_path == f"prompts/{PROMPT_VERSION}.txt"
