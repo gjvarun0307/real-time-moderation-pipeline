@@ -2,6 +2,7 @@ import time
 from pathlib import Path
 
 import pytest
+from structlog.testing import capture_logs
 
 from adjudicator.circuit_breaker import CircuitBreaker, CircuitState
 from adjudicator.client import AdjudicatorClient
@@ -10,6 +11,7 @@ from adjudicator.providers.base import (
     AdjudicationUsage,
     ProviderBadResponse,
     ProviderClientError,
+    ProviderRateLimited,
     ProviderResult,
     ProviderServerError,
 )
@@ -268,3 +270,67 @@ async def test_half_open_probe_is_released_after_an_unjudged_attempt(tmp_path, f
 
     assert gemini.calls  # the probe was made
     assert breaker.allow_request(time.monotonic()) is True
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (ProviderClientError("body quoting hello", status=401), 401),
+        (ProviderRateLimited("body quoting hello", status=429), 429),
+        (ProviderServerError("body quoting hello", status=503), 503),
+        (ProviderServerError("connection reset"), None),
+        (ProviderBadResponse("reply has no candidates"), None),
+    ],
+)
+async def test_provider_failure_is_logged_without_its_message(tmp_path, error, status):
+    client = _client([FakeProvider("gemini", [error])], tmp_path)
+
+    with capture_logs() as logs:
+        await client.adjudicate(_message())
+
+    assert logs == [
+        {
+            "event": "adjudicator_provider_failed",
+            "log_level": "warning",
+            "provider": "gemini",
+            "error_type": type(error).__name__,
+            "status": status,
+            "repair": False,
+        }
+    ]
+
+
+async def test_failed_repair_call_is_logged(tmp_path):
+    error = ProviderServerError("body quoting hello", status=500)
+    client = _client([FakeProvider("gemini", ["not json", error])], tmp_path)
+
+    with capture_logs() as logs:
+        await client.adjudicate(_message())
+
+    assert [(e["event"], e["status"], e["repair"]) for e in logs] == [
+        ("adjudicator_provider_failed", 500, True)
+    ]
+
+
+async def test_reply_still_invalid_after_repair_is_logged_without_its_text(tmp_path):
+    client = _client([FakeProvider("gemini", ["not json", "hello again"])], tmp_path)
+
+    with capture_logs() as logs:
+        await client.adjudicate(_message())
+
+    assert logs == [
+        {
+            "event": "adjudicator_reply_invalid",
+            "log_level": "warning",
+            "provider": "gemini",
+        }
+    ]
+
+
+async def test_success_logs_nothing(tmp_path):
+    client = _client([FakeProvider("gemini", [_VALID_JSON])], tmp_path)
+
+    with capture_logs() as logs:
+        await client.adjudicate(_message())
+
+    assert logs == []

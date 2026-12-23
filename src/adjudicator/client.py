@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import structlog
 from pydantic import ValidationError
 
 from adjudicator.circuit_breaker import CircuitBreaker
@@ -31,6 +32,20 @@ from common.metrics import (
     adjudicator_validation_repair_total,
 )
 from common.schemas import AdjudicateResponse, EscalateMessage
+
+logger = structlog.get_logger()
+
+
+def _log_failure(provider_name: str, error: ProviderError, *, repair: bool) -> None:
+    """Log a failed provider call. Leaves out the error's message, which can
+    carry the reply body."""
+    logger.warning(
+        "adjudicator_provider_failed",
+        provider=provider_name,
+        error_type=type(error).__name__,
+        status=error.status,
+        repair=repair,
+    )
 
 
 @dataclass(frozen=True)
@@ -107,22 +122,26 @@ class AdjudicatorClient:
         """Tries one provider. None means the next one should be tried."""
         try:
             result = await self._call(provider, prompt)
-        except ProviderClientError:
+        except ProviderClientError as error:
+            _log_failure(provider.name, error, repair=False)
             adjudicator_requests_total.labels(
                 provider=provider.name, outcome="client_error"
             ).inc()
             return None
-        except ProviderBadResponse:
+        except ProviderBadResponse as error:
+            _log_failure(provider.name, error, repair=False)
             adjudicator_requests_total.labels(
                 provider=provider.name, outcome="bad_response"
             ).inc()
             return None
-        except ProviderRateLimited:
+        except ProviderRateLimited as error:
+            _log_failure(provider.name, error, repair=False)
             adjudicator_rate_limited_total.labels(provider=provider.name).inc()
             adjudicator_requests_total.labels(provider=provider.name, outcome="error").inc()
             breaker.record_failure(time.monotonic())
             return None
-        except ProviderServerError:
+        except ProviderServerError as error:
+            _log_failure(provider.name, error, repair=False)
             adjudicator_requests_total.labels(provider=provider.name, outcome="error").inc()
             breaker.record_failure(time.monotonic())
             return None
@@ -130,14 +149,15 @@ class AdjudicatorClient:
         breaker.record_success()
         self._record_cost(provider.name, result.usage)
 
-        validated, error = self._try_validate(result.raw_text)
+        validated, invalid_reason = self._try_validate(result.raw_text)
         if validated is None:
             repair_prompt = self._prompt_builder.build_repair(
-                message, result.raw_text, error or "unknown validation error"
+                message, result.raw_text, invalid_reason or "unknown validation error"
             )
             try:
                 repair_result = await self._paced_complete(provider, repair_prompt)
-            except ProviderError:
+            except ProviderError as failure:
+                _log_failure(provider.name, failure, repair=True)
                 adjudicator_validation_repair_total.labels(outcome="call_failed").inc()
                 return AdjudicateOutcome(
                     kind="dlq",
@@ -147,6 +167,7 @@ class AdjudicatorClient:
             self._record_cost(provider.name, repair_result.usage)
             validated, _error = self._try_validate(repair_result.raw_text)
             if validated is None:
+                logger.warning("adjudicator_reply_invalid", provider=provider.name)
                 adjudicator_validation_repair_total.labels(outcome="still_invalid").inc()
                 return AdjudicateOutcome(
                     kind="dlq",

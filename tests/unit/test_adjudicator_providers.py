@@ -6,8 +6,10 @@ import pytest
 from adjudicator.providers.base import (
     ProviderBadResponse,
     ProviderClientError,
+    ProviderError,
     ProviderRateLimited,
     ProviderServerError,
+    raise_for_status,
 )
 from adjudicator.providers.gemini import GeminiProvider
 from adjudicator.providers.groq import GroqProvider
@@ -263,3 +265,11 @@ async def test_reply_without_usable_text_is_a_bad_response(provider_class, body)
 
     assert _SECRET not in str(raised.value)
     assert "SAFETY" not in str(raised.value)
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 503])
+def test_raise_for_status_keeps_the_status_code(status):
+    with pytest.raises(ProviderError) as caught:
+        raise_for_status(status, "body")
+
+    assert caught.value.status == status

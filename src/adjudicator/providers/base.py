@@ -9,7 +9,12 @@ import orjson
 
 
 class ProviderError(Exception):
-    """Base for every error a provider adapter can raise."""
+    """Base for every error a provider adapter can raise. `status` is the HTTP
+    status code, or None if the failure was not an error status."""
+
+    def __init__(self, message: str = "", *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class ProviderClientError(ProviderError):
@@ -81,8 +86,8 @@ def require_text(data: object, path: tuple[str | int, ...]) -> str:
 def raise_for_status(status: int, body: str) -> None:
     """Maps an HTTP status code to the right ProviderError subclass, if any."""
     if status == 429:
-        raise ProviderRateLimited(body)
+        raise ProviderRateLimited(body, status=status)
     if 500 <= status:
-        raise ProviderServerError(f"status={status} body={body}")
+        raise ProviderServerError(f"status={status} body={body}", status=status)
     if 400 <= status < 500:
-        raise ProviderClientError(f"status={status} body={body}")
+        raise ProviderClientError(f"status={status} body={body}", status=status)
