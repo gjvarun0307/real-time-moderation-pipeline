@@ -1,4 +1,5 @@
-from ingest.cursor_store import clamp_cursor
+from common.redis_flag import REDIS_TIMEOUT_SECONDS
+from ingest.cursor_store import CursorStore, clamp_cursor
 
 ONE_HOUR_US = 3600 * 1_000_000
 
@@ -19,3 +20,10 @@ def test_clamp_cursor_stale_cursor_gets_floored():
     result = clamp_cursor(stale_cursor, now_us, max_staleness_seconds=3600)
     assert result == now_us - ONE_HOUR_US
     assert result > stale_cursor
+
+
+def test_cursor_store_client_has_timeouts():
+    store = CursorStore("redis://localhost:6379/0", "ingest:cursor")
+    options = store._client.connection_pool.connection_kwargs
+    assert options["socket_timeout"] == REDIS_TIMEOUT_SECONDS
+    assert options["socket_connect_timeout"] == REDIS_TIMEOUT_SECONDS

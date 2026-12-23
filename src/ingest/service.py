@@ -1,11 +1,15 @@
+import asyncio
+
 import structlog
+from redis.exceptions import RedisError
 
 from common.config import IngestSettings
+from common.lag_signal import LagSignal
 from common.langtags import canonicalize_langs
 from common.metrics import ingest_lang_skipped_total, ingest_lang_supported_total
 from common.normalization import normalize
 from common.schemas import PostsRawMessage, RawEvent
-from ingest.backpressure import AdaptiveQueue
+from ingest.backpressure import AdaptiveQueue, lag_multiplier
 from ingest.cursor_store import CursorStore
 from ingest.dedup import BloomDedup, build_post_key
 from ingest.filter import Accepted, Rejected, classify
@@ -27,6 +31,7 @@ class IngestService:
         queue: "AdaptiveQueue[PostsRawMessage]",
         producer: PostsProducer,
         cursor_store: CursorStore,
+        lag_signal: LagSignal,
     ) -> None:
         self._settings = settings
         self._source = source
@@ -35,6 +40,7 @@ class IngestService:
         self._queue = queue
         self._producer = producer
         self._cursor_store = cursor_store
+        self._lag_signal = lag_signal
         self._ready = False
 
     async def start(self) -> None:
@@ -45,6 +51,7 @@ class IngestService:
         self._ready = False
         await self._producer.stop()
         await self._cursor_store.close()
+        await self._lag_signal.close()
 
     def is_ready(self) -> bool:
         return self._ready
@@ -60,6 +67,26 @@ class IngestService:
         while True:
             message = await self._queue.queue.get()
             await self._producer.produce_post(message)
+
+    async def run_lag_poll_loop(self) -> None:
+        """Keeps the queue's lag multiplier in step with the published lag,
+        using the configured rate whenever no lag can be read. Returns at
+        once if lag shedding is disabled.
+        """
+        if not self._settings.lag_shedding_enabled:
+            return
+        current = 1.0
+        while True:
+            try:
+                lag = await self._lag_signal.read()
+            except RedisError:
+                lag = None
+            multiplier = lag_multiplier(lag)
+            if multiplier != current:
+                self._queue.set_lag_multiplier(multiplier)
+                logger.info("ingest_lag_multiplier_changed", multiplier=multiplier, lag=lag)
+                current = multiplier
+            await asyncio.sleep(self._settings.lag_poll_interval_seconds)
 
     async def _handle_event(self, event: RawEvent) -> None:
         result = classify(event, self._settings.wanted_collections)
@@ -118,4 +145,7 @@ def build_service(settings: IngestSettings) -> IngestService:
             settings.kafka_bootstrap_servers, settings.posts_raw_topic, settings.dlq_topic
         ),
         cursor_store=cursor_store,
+        lag_signal=LagSignal(
+            settings.redis_url, settings.lag_signal_key, settings.lag_signal_ttl_seconds
+        ),
     )

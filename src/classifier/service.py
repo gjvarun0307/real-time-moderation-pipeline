@@ -3,6 +3,7 @@ from pathlib import Path
 
 import orjson
 import structlog
+from redis.exceptions import RedisError
 
 from classifier.budget_guard import BudgetCounter, BudgetGuard
 from classifier.consumer import PostsConsumer
@@ -13,6 +14,7 @@ from classifier.tier1.download import fetch_model_artifacts
 from classifier.tier1.model import Tier1Model
 from common.config import ClassifierSettings
 from common.dead_letter import DeadLetters
+from common.lag_signal import LagSignal
 from common.metrics import (
     classifier_consumer_lag,
     classifier_verdict_latency_seconds,
@@ -40,6 +42,7 @@ class ClassifierService:
         tier0_lexicons: dict[str, Lexicon],
         tier1: Tier1Model,
         budget_guard: BudgetGuard,
+        lag_signal: LagSignal,
     ) -> None:
         self._settings = settings
         self._consumer = consumer
@@ -49,6 +52,7 @@ class ClassifierService:
         self._tier0_lexicons = tier0_lexicons
         self._tier1 = tier1
         self._budget_guard = budget_guard
+        self._lag_signal = lag_signal
         self._ready = False
 
     async def start(self) -> None:
@@ -63,6 +67,7 @@ class ClassifierService:
         await self._producer.stop()
         await self._store.stop()
         await self._budget_guard.close()
+        await self._lag_signal.close()
 
     def is_ready(self) -> bool:
         return self._ready
@@ -85,7 +90,19 @@ class ClassifierService:
     async def run_lag_reporter_loop(self) -> None:
         while True:
             await asyncio.sleep(LAG_REPORT_INTERVAL_SECONDS)
-            classifier_consumer_lag.set(await self._consumer.current_lag())
+            try:
+                lag = await self._consumer.current_lag()
+            except Exception as error:
+                # A rebalance during the read raises; try again next tick.
+                logger.warning("classifier_lag_read_failed", error_type=type(error).__name__)
+                continue
+            if lag is None:
+                continue
+            classifier_consumer_lag.set(lag)
+            try:
+                await self._lag_signal.publish(lag)
+            except RedisError as error:
+                logger.warning("classifier_lag_publish_failed", error_type=type(error).__name__)
 
     async def run_db_size_loop(self) -> None:
         while True:
@@ -161,4 +178,7 @@ def build_service(settings: ClassifierSettings) -> ClassifierService:
         tier0_lexicons=tier0_lexicons,
         tier1=tier1,
         budget_guard=budget_guard,
+        lag_signal=LagSignal(
+            settings.redis_url, settings.lag_signal_key, settings.lag_signal_ttl_seconds
+        ),
     )

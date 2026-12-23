@@ -141,7 +141,12 @@ class AdjudicatorService:
     async def run_lag_reporter_loop(self) -> None:
         while True:
             await asyncio.sleep(LAG_REPORT_INTERVAL_SECONDS)
-            lag = await self._consumer.current_lag()
+            try:
+                lag = await self._consumer.current_lag()
+            except Exception as error:
+                # A rebalance during the read raises; try again next tick.
+                logger.warning("adjudicator_lag_read_failed", error_type=type(error).__name__)
+                continue
             adjudicator_consumer_lag.set(lag)
             try:
                 if should_activate_overflow(lag, self._settings.overflow_lag_threshold):

@@ -1,6 +1,8 @@
+import pytest
+
 from common.determinism import deterministic_fraction
 from common.metrics import ingest_dropped_total, ingest_queue_depth, ingest_sample_rate
-from ingest.backpressure import AdaptiveQueue, sample_tier
+from ingest.backpressure import AdaptiveQueue, lag_multiplier, sample_tier
 
 
 def _find_key_below(rate: float, start: int = 0) -> str:
@@ -141,3 +143,78 @@ def test_tier_transition_updates_gauges():
     admitted_key = _find_key_below(0.50)
     assert q.offer(admitted_key, "item") is True
     assert ingest_queue_depth._value.get() == q.queue.qsize()
+
+
+@pytest.mark.parametrize(
+    ("lag", "expected"),
+    [
+        (None, 1.0),
+        (0, 1.0),
+        (199, 1.0),
+        (200, 0.5),
+        (999, 0.5),
+        (1000, 0.2),
+        (2999, 0.2),
+        (3000, 0.05),
+        (1_000_000, 0.05),
+    ],
+)
+def test_lag_multiplier_boundaries(lag, expected):
+    assert lag_multiplier(lag) == expected
+
+
+def test_lag_multiplier_never_raises_rate():
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=1000, sample_rate_floor=0.1)
+    q.set_lag_multiplier(0.5)
+    q.offer("k", "x")
+    assert ingest_sample_rate._value.get() == pytest.approx(0.05)
+
+
+def test_tier_rate_still_wins_when_lower_than_the_lagged_floor():
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=1000, sample_rate_floor=0.5)
+    for i in range(950):
+        q.queue.put_nowait(f"prefill-{i}")
+    q.set_lag_multiplier(0.5)
+    q.offer("k", "x")
+    assert ingest_sample_rate._value.get() == pytest.approx(0.05)
+
+
+def _dropped(reason: str) -> float:
+    return ingest_dropped_total.labels(reason=reason)._value.get()
+
+
+def test_drop_caused_by_lag_is_counted_as_sample_lag():
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=1000, sample_rate_floor=0.5)
+    q.set_lag_multiplier(0.2)  # effective rate 0.1
+    key = next(k for k in (f"probe-{i}" for i in range(1000))
+               if 0.1 <= deterministic_fraction(k) < 0.5)
+    lag_before, normal_before = _dropped("sample_lag"), _dropped("sample_normal")
+
+    assert q.offer(key, "x") is False
+
+    assert _dropped("sample_lag") == lag_before + 1
+    assert _dropped("sample_normal") == normal_before
+
+
+def test_drop_that_would_happen_without_lag_keeps_its_reason():
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=1000, sample_rate_floor=0.5)
+    q.set_lag_multiplier(0.2)
+    lag_before, normal_before = _dropped("sample_lag"), _dropped("sample_normal")
+
+    assert q.offer(_find_key_at_least(0.5), "x") is False
+
+    assert _dropped("sample_lag") == lag_before
+    assert _dropped("sample_normal") == normal_before + 1
+
+
+def test_restoring_the_multiplier_restores_the_configured_rate():
+    q: AdaptiveQueue[str] = AdaptiveQueue(maxsize=1000, sample_rate_floor=0.5)
+    key = next(k for k in (f"probe-{i}" for i in range(1000))
+               if 0.025 <= deterministic_fraction(k) < 0.5)
+    q.set_lag_multiplier(0.05)
+    assert q.offer(key, "x") is False
+
+    q.set_lag_multiplier(1.0)
+
+    assert q.offer(key, "x") is True
+    assert ingest_sample_rate._value.get() == 0.5

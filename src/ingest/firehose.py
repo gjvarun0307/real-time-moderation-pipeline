@@ -8,6 +8,7 @@ import orjson
 import structlog
 import websockets
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 from websockets.exceptions import WebSocketException
 
 from common.config import IngestSettings
@@ -47,9 +48,24 @@ class JetstreamSource(FirehoseSource):
         self._last_cursor_us: int | None = None
 
     async def _effective_start_cursor(self) -> int | None:
-        persisted = await self._cursor_store.load()
+        """Returns the cursor to resume from, or None to start live if there is
+        none. Uses the last cursor seen by this source if the saved one cannot
+        be loaded.
+        """
+        try:
+            persisted = await self._cursor_store.load()
+        except RedisError as exc:
+            logger.warning("cursor_load_failed", error=type(exc).__name__)
+            persisted = self._last_cursor_us
         now_us = int(time.time() * 1_000_000)
         return clamp_cursor(persisted, now_us, self._settings.cursor_max_staleness_seconds)
+
+    async def _persist_cursor(self, cursor_us: int) -> None:
+        """Saves the cursor, logging rather than raising if it cannot be saved."""
+        try:
+            await self._cursor_store.persist(cursor_us)
+        except RedisError as exc:
+            logger.warning("cursor_persist_failed", error=type(exc).__name__)
 
     def _build_url(self, endpoint: str, cursor_us: int | None) -> str:
         url = f"{endpoint}?wantedCollections={self._settings.wanted_collections}"
@@ -89,7 +105,7 @@ class JetstreamSource(FirehoseSource):
                         now_mono = time.monotonic()
                         persist_interval = self._settings.cursor_persist_interval_seconds
                         if now_mono - last_persist >= persist_interval:
-                            await self._cursor_store.persist(self._last_cursor_us)
+                            await self._persist_cursor(self._last_cursor_us)
                             last_persist = now_mono
 
                         yield event
@@ -111,5 +127,5 @@ class JetstreamSource(FirehoseSource):
                 attempt += 1
                 endpoint_idx += 1
                 if self._last_cursor_us is not None:
-                    await self._cursor_store.persist(self._last_cursor_us)
+                    await self._persist_cursor(self._last_cursor_us)
                 await asyncio.sleep(delay)

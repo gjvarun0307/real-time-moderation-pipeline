@@ -38,21 +38,27 @@ class PostsConsumer:
             raise RuntimeError("PostsConsumer.start() was never called")
         await self._consumer.commit()
 
-    async def current_lag(self) -> int:
-        """Summed lag across currently assigned partitions.
+    async def current_lag(self) -> int | None:
+        """Summed lag across currently assigned partitions, measured from the
+        committed offset, or from the fetch position where nothing has been
+        committed yet. None if the lag is not known: nothing is assigned, or an
+        assigned partition has no highwater offset yet.
 
-        `highwater()` is a cheap local read of the last-known broker
-        offset; `position()` is the documented async call for this
-        consumer's own current offset, so an accurate reading needs one
-        broker round-trip per assigned partition — fine at the interval
-        a metrics-reporting loop calls this on, not fine per-message.
+        Reading the committed offset takes a broker round-trip per assigned
+        partition, so call this periodically rather than per message.
         """
         if self._consumer is None:
-            return 0
+            return None
+        assignment = self._consumer.assignment()
+        if not assignment:
+            return None
         total = 0
-        for tp in self._consumer.assignment():
+        for tp in assignment:
             highwater = self._consumer.highwater(tp)
-            position = await self._consumer.position(tp)
-            if highwater is not None and position is not None:
-                total += max(0, highwater - position)
+            offset = await self._consumer.committed(tp)
+            if offset is None:
+                offset = await self._consumer.position(tp)
+            if highwater is None or offset is None:
+                return None
+            total += max(0, highwater - offset)
         return total

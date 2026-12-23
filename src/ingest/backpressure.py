@@ -18,6 +18,17 @@ def sample_tier(utilization: float) -> tuple[str, float]:
     return "CRITICAL", 0.05
 
 
+def lag_multiplier(lag: int | None) -> float:
+    """Factor to apply to the sampling rate for a given consumer lag."""
+    if lag is None or lag < 200:
+        return 1.0
+    if lag < 1000:
+        return 0.5
+    if lag < 3000:
+        return 0.2
+    return 0.05
+
+
 class AdaptiveQueue[T]:
     """Bounded queue with deterministic sampling that admits fewer items
     as it fills, rather than blocking or growing unbounded.
@@ -28,6 +39,11 @@ class AdaptiveQueue[T]:
         self._maxsize = maxsize
         self._sample_rate_floor = sample_rate_floor
         self._current_tier = "NORMAL"
+        self._lag_multiplier = 1.0
+
+    def set_lag_multiplier(self, m: float) -> None:
+        """Scales the sample rate floor for all later offers."""
+        self._lag_multiplier = m
 
     def offer(self, key: str, item: T) -> bool:
         """Admits or drops `item`, keyed deterministically on `key` so
@@ -39,7 +55,8 @@ class AdaptiveQueue[T]:
         # the configured floor is an unconditional cap; tier-based
         # sampling can still push the rate lower if the queue itself
         # is under pressure, but never higher than the floor
-        rate = min(self._sample_rate_floor, tier_rate)
+        unlagged_rate = min(self._sample_rate_floor, tier_rate)
+        rate = min(self._sample_rate_floor * self._lag_multiplier, tier_rate)
         ingest_sample_rate.set(rate)
 
         if tier != self._current_tier:
@@ -52,8 +69,10 @@ class AdaptiveQueue[T]:
             )
             self._current_tier = tier
 
-        if deterministic_fraction(key) >= rate:
-            ingest_dropped_total.labels(reason=f"sample_{tier.lower()}").inc()
+        fraction = deterministic_fraction(key)
+        if fraction >= rate:
+            reason = "sample_lag" if fraction < unlagged_rate else f"sample_{tier.lower()}"
+            ingest_dropped_total.labels(reason=reason).inc()
             return False
 
         try:

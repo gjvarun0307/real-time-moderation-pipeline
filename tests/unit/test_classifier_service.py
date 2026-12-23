@@ -7,6 +7,7 @@ import asyncpg
 import orjson
 import pytest
 import structlog
+from aiokafka.errors import IllegalStateError
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from classifier import service as service_module
@@ -18,6 +19,7 @@ from common.dead_letter import TooManyFailures
 from common.logging import configure_logging
 from common.metrics import (
     classifier_budget_unavailable_total,
+    classifier_consumer_lag,
     classifier_escalation_sampled_out_total,
     classifier_persist_failures_total,
     moderation_verdicts_total,
@@ -111,6 +113,21 @@ class FakeStore:
         return 0
 
 
+class FakeLagSignal:
+    def __init__(self) -> None:
+        self.published: list[int] = []
+        self.errors: list[Exception] = []
+        self.closed = False
+
+    async def publish(self, lag: int) -> None:
+        if self.errors:
+            raise self.errors.pop(0)
+        self.published.append(lag)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 class FakeTier1:
     model_version = "tier1-onnx-fake"
 
@@ -197,6 +214,7 @@ def _build(raw_values: list[bytes | None], allow_sample_bps: int = 0, store_fail
         tier0_lexicons={},
         tier1=FakeTier1(),
         budget_guard=budget_guard,
+        lag_signal=FakeLagSignal(),
     )
     return service, consumer, producer, store, budget_guard
 
@@ -441,6 +459,36 @@ async def test_start_and_stop_wire_through_to_all_collaborators():
     assert service.is_ready() is False
     assert consumer.stopped and producer.stopped and store.stopped
     assert budget_guard.closed
+    assert service._lag_signal.closed
+
+
+async def test_lag_loop_publishes_the_gauge_value_and_survives_a_redis_error(monkeypatch):
+    service, consumer, *_ = _build([])
+    signal = service._lag_signal
+    signal.errors = [RedisConnectionError("unreachable")]
+    lags = [500, 700]
+    observed: list[float] = []
+    sleeps = 0
+
+    async def current_lag() -> int:
+        return lags.pop(0)
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps > 1:
+            observed.append(classifier_consumer_lag._value.get())
+        if not lags:
+            raise _StopLoop
+
+    consumer.current_lag = current_lag
+    monkeypatch.setattr(service_module.asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(_StopLoop):
+        await service.run_lag_reporter_loop()
+
+    assert observed == [500, 700]
+    assert signal.published == [700]
 
 
 async def test_each_verdict_is_recorded_once(monkeypatch):
@@ -521,3 +569,36 @@ async def test_redis_outage_still_gives_every_post_a_verdict():
     assert {v.resolved_tier for v in producer.produced} == {1}
     assert unavailable._value.get() == unavailable_before + 15
     assert sampled_out._value.get() == sampled_out_before
+
+
+@pytest.mark.parametrize("error", [IllegalStateError("revoked"), AssertionError("revoked")])
+async def test_lag_loop_skips_a_tick_when_lag_cannot_be_read(monkeypatch, error):
+    service, consumer, *_ = _build([])
+    results: list[object] = [error, None, 700]
+    observed: list[float] = []
+    sleeps = 0
+
+    async def current_lag() -> int | None:
+        result = results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps > 1:
+            observed.append(classifier_consumer_lag._value.get())
+        if not results:
+            raise _StopLoop
+
+    consumer.current_lag = current_lag
+    classifier_consumer_lag.set(7)
+    monkeypatch.setattr(service_module.asyncio, "sleep", fake_sleep)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(_StopLoop):
+        await service.run_lag_reporter_loop()
+
+    assert observed == [7, 7, 700]
+    assert service._lag_signal.published == [700]
+    assert [(e["log_level"], e["error_type"]) for e in logs] == [("warning", type(error).__name__)]

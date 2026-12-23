@@ -1,5 +1,7 @@
 import redis.asyncio as redis
 
+from common.redis_flag import REDIS_TIMEOUT_SECONDS
+
 
 def clamp_cursor(
     persisted_cursor_us: int | None, now_us: int, max_staleness_seconds: int
@@ -15,7 +17,12 @@ class CursorStore:
     """Redis-backed cursor persistence."""
 
     def __init__(self, redis_url: str, key: str) -> None:
-        self._client = redis.from_url(redis_url, decode_responses=True)
+        self._client = redis.from_url(
+            redis_url,
+            decode_responses=True,
+            socket_timeout=REDIS_TIMEOUT_SECONDS,
+            socket_connect_timeout=REDIS_TIMEOUT_SECONDS,
+        )
         self._key = key
 
     async def load(self) -> int | None:

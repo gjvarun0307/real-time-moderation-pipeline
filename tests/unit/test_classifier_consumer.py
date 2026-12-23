@@ -18,6 +18,7 @@ class FakeAIOKafkaConsumer:
         self._assignment: set[str] = set()
         self._highwater: dict[str, int | None] = {}
         self._position: dict[str, int | None] = {}
+        self._committed: dict[str, int | None] = {}
 
     async def start(self) -> None:
         self.started = True
@@ -43,6 +44,9 @@ class FakeAIOKafkaConsumer:
 
     async def position(self, tp: str) -> int | None:
         return self._position.get(tp)
+
+    async def committed(self, tp: str) -> int | None:
+        return self._committed.get(tp)
 
 
 @pytest.fixture
@@ -86,14 +90,54 @@ async def test_current_lag_sums_across_assigned_partitions(consumer):
     assert await c.current_lag() == 10
 
 
-async def test_current_lag_ignores_partitions_missing_highwater_or_position(consumer):
+async def test_current_lag_is_unknown_while_any_highwater_is_unknown(consumer):
+    c, fake = consumer
+    fake._assignment = {"posts.raw-0", "posts.raw-1"}
+    fake._highwater = {"posts.raw-0": 100}
+    fake._position = {"posts.raw-0": 90, "posts.raw-1": 5}
+    assert await c.current_lag() is None
+
+
+async def test_current_lag_is_unknown_without_an_assignment(consumer):
+    c, _fake = consumer
+    assert await c.current_lag() is None
+
+
+async def test_current_lag_of_an_empty_partition_is_zero(consumer):
     c, fake = consumer
     fake._assignment = {"posts.raw-0"}
-    fake._highwater = {}  # unknown yet
-    fake._position = {"posts.raw-0": 5}
+    fake._highwater = {"posts.raw-0": 0}
+    fake._position = {"posts.raw-0": 0}
     assert await c.current_lag() == 0
 
 
-async def test_current_lag_before_start_is_zero():
+async def test_current_lag_before_start_is_unknown():
     c = PostsConsumer(bootstrap_servers="fake:9092", topic="posts.raw", group_id="classifier")
-    assert await c.current_lag() == 0
+    assert await c.current_lag() is None
+
+
+async def test_lag_uses_committed_offset(consumer):
+    c, fake = consumer
+    fake._assignment = {"posts.raw-0"}
+    fake._highwater = {"posts.raw-0": 100}
+    fake._position = {"posts.raw-0": 90}
+    fake._committed = {"posts.raw-0": 40}
+    assert await c.current_lag() == 60
+
+
+async def test_lag_falls_back_to_position_without_a_commit(consumer):
+    c, fake = consumer
+    fake._assignment = {"posts.raw-0"}
+    fake._highwater = {"posts.raw-0": 100}
+    fake._position = {"posts.raw-0": 90}
+    fake._committed = {"posts.raw-0": None}
+    assert await c.current_lag() == 10
+
+
+async def test_committed_offset_of_zero_is_not_treated_as_missing(consumer):
+    c, fake = consumer
+    fake._assignment = {"posts.raw-0"}
+    fake._highwater = {"posts.raw-0": 100}
+    fake._position = {"posts.raw-0": 90}
+    fake._committed = {"posts.raw-0": 0}
+    assert await c.current_lag() == 100

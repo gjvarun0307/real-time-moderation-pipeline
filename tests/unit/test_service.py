@@ -5,10 +5,13 @@ from collections.abc import AsyncIterator
 import pytest
 import structlog
 from prometheus_client import REGISTRY
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from common.config import IngestSettings
 from common.logging import configure_logging
+from common.metrics import ingest_sample_rate
 from common.schemas import PostsRawMessage, RawEvent
+from ingest import service as service_module
 from ingest.backpressure import AdaptiveQueue
 from ingest.dedup import BloomDedup
 from ingest.firehose import FirehoseSource
@@ -37,6 +40,25 @@ class FakeIdentifier:
 class FakeCursorStore:
     async def close(self) -> None:
         pass
+
+
+class FakeLagSignal:
+    """Returns (or raises) each scripted result in turn."""
+
+    def __init__(self, results: list[object] | None = None) -> None:
+        self.results = results or []
+        self.reads = 0
+        self.closed = False
+
+    async def read(self) -> int | None:
+        self.reads += 1
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def close(self) -> None:
+        self.closed = True
 
 
 class FakeProducer:
@@ -108,6 +130,7 @@ def _build_service(
         queue=queue,
         producer=producer,
         cursor_store=FakeCursorStore(),
+        lag_signal=FakeLagSignal(),
     )
     return service, producer, queue
 
@@ -256,6 +279,7 @@ async def test_run_produce_loop_drains_queue_via_producer():
         queue=queue,
         producer=producer,
         cursor_store=FakeCursorStore(),
+        lag_signal=FakeLagSignal(),
     )
 
     msg = PostsRawMessage(
@@ -283,3 +307,63 @@ async def test_run_produce_loop_drains_queue_via_producer():
         await task
 
     assert sent == [msg]
+
+
+class _StopLoop(Exception):
+    pass
+
+
+async def _poll_lag(monkeypatch, results: list[object]) -> tuple[list[float], list[dict]]:
+    """Runs the lag loop over `results`; returns the rate after each poll and the logs."""
+    service, _producer, queue = _build_service([])
+    queue = AdaptiveQueue(maxsize=100, sample_rate_floor=0.1)
+    service._queue = queue
+    signal = FakeLagSignal(list(results))
+    service._lag_signal = signal
+    rates: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        assert seconds == 5.0
+        queue.offer("k", "x")  # type: ignore[arg-type]
+        rates.append(ingest_sample_rate._value.get())
+        if not signal.results:
+            raise _StopLoop
+
+    monkeypatch.setattr(service_module.asyncio, "sleep", fake_sleep)
+    with structlog.testing.capture_logs() as logs, pytest.raises(_StopLoop):
+        await service.run_lag_poll_loop()
+    return rates, [e for e in logs if e["event"] == "ingest_lag_multiplier_changed"]
+
+
+async def test_lag_loop_lowers_the_rate_and_recovers(monkeypatch):
+    rates, changes = await _poll_lag(monkeypatch, [5000, 4000, 500, None])
+    assert rates == pytest.approx([0.005, 0.005, 0.05, 0.1])
+    assert [e["multiplier"] for e in changes] == [0.05, 0.5, 1.0]
+
+
+async def test_redis_error_keeps_configured_rate(monkeypatch):
+    error = RedisConnectionError("unreachable")
+    rates, changes = await _poll_lag(monkeypatch, [error, error, 5000, error, 5000])
+    assert rates == pytest.approx([0.1, 0.1, 0.005, 0.1, 0.005])
+    assert [e["multiplier"] for e in changes] == [0.05, 1.0, 0.05]
+
+
+async def test_shedding_disabled_ignores_lag():
+    service, _producer, queue = _build_service([])
+    service._settings = IngestSettings(author_hash_salt="test-salt", lag_shedding_enabled=False)
+    signal = FakeLagSignal([5000])
+    service._lag_signal = signal
+
+    await asyncio.wait_for(service.run_lag_poll_loop(), timeout=1)
+
+    queue.offer("k", "x")  # type: ignore[arg-type]
+    assert signal.reads == 0
+    assert ingest_sample_rate._value.get() == 1.0
+
+
+async def test_stop_closes_the_lag_signal():
+    service, _producer, _queue = _build_service([])
+    signal = FakeLagSignal()
+    service._lag_signal = signal
+    await service.stop()
+    assert signal.closed

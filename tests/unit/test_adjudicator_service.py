@@ -6,6 +6,7 @@ import asyncpg
 import orjson
 import pytest
 import structlog
+from aiokafka.errors import IllegalStateError
 from pydantic import ValidationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 
@@ -545,3 +546,37 @@ async def test_lag_loop_survives_a_redis_error(monkeypatch, lag):
     assert seen == [lag + 1, lag + 2]
     assert adjudicator_overflow_active._value.get() == 7
     assert [(e["log_level"], e["error_type"]) for e in logs] == [("warning", "ConnectionError")] * 2
+
+
+@pytest.mark.parametrize("error", [IllegalStateError("revoked"), AssertionError("revoked")])
+async def test_lag_loop_skips_a_tick_when_lag_cannot_be_read(monkeypatch, error):
+    service, consumer, _producer, overflow_flag, _client = _build([], _verdict_outcome())
+    results: list[object] = [error, 700]
+    observed: list[float] = []
+    sleeps = 0
+
+    async def current_lag() -> int:
+        result = results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps > 1:
+            observed.append(adjudicator_consumer_lag._value.get())
+        if not results:
+            raise _StopLoop
+
+    consumer.current_lag = current_lag
+    adjudicator_consumer_lag.set(7)
+    adjudicator_overflow_active.set(7)
+    monkeypatch.setattr(service_module.asyncio, "sleep", fake_sleep)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(_StopLoop):
+        await service.run_lag_reporter_loop()
+
+    assert observed == [7, 700]
+    assert adjudicator_overflow_active._value.get() == 1
+    assert [(e["log_level"], e["error_type"]) for e in logs] == [("warning", type(error).__name__)]

@@ -45,7 +45,11 @@ async def run(settings: IngestSettings, http_port: int = 8000) -> None:
     logger.info("ingest_service_started", http_port=http_port)
 
     try:
-        await asyncio.gather(service.run_ingest_loop(), service.run_produce_loop())
+        await asyncio.gather(
+            service.run_ingest_loop(),
+            service.run_produce_loop(),
+            service.run_lag_poll_loop(),
+        )
     finally:
         await service.stop()
         await runner.cleanup()
