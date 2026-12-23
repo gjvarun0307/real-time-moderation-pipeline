@@ -25,8 +25,11 @@ RUN groupadd --system app && useradd --system --gid app --no-create-home app
 
 COPY --from=builder /venv /venv
 
+# ORT_DISABLE_TELEMETRY: ONNX Runtime otherwise uploads usage data from background
+# threads, which can abort the process while it exits.
 ENV PATH="/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
+    ORT_DISABLE_TELEMETRY=1 \
     CLASSIFIER_TIER1_MODEL_CACHE_DIR=/app/models/tier1 \
     CLASSIFIER_LEXICON_DIR=/app/models/lexicons
 
