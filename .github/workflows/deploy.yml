@@ -4,15 +4,23 @@ on:
   push:
     branches: [main]
     paths:
-      - "src/classifier/**"
-      - "src/common/**"
-      - "docker/classifier.Dockerfile"
+      - "src/**"
+      - "docker/**"
+      - "prompts/**"
+      - "infra/k8s/base/**"
       - "models/lexicons/**"
       - "pyproject.toml"
-  workflow_dispatch: {}
+      - ".github/workflows/deploy.yml"
+      - "scripts/download_fasttext_model.sh"
+  workflow_dispatch:
+    inputs:
+      start_stopped:
+        description: Start services that are at 0 replicas or not created yet
+        type: boolean
+        default: false
 
 concurrency:
-  group: deploy-classifier
+  group: deploy
   cancel-in-progress: false
 
 jobs:
@@ -27,29 +35,45 @@ jobs:
       - run: ruff check src tests
       - run: mypy src
       - run: pytest tests/unit -q
+      - name: Render the manifests
+        run: kubectl kustomize infra/k8s/base > /dev/null
+      - name: Check the Prometheus config and alert rules
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/infra/k8s/base/prometheus:/etc/prometheus:ro" \
+            prom/prometheus:v2.55.1 check rules /etc/prometheus/alerts.yml
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/infra/k8s/base/prometheus:/etc/prometheus:ro" \
+            prom/prometheus:v2.55.1 check config /etc/prometheus/prometheus.yml
 
-  build-classifier:
+  build:
     needs: test
     # Native arm64 build — free public repos
     runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        service: [ingest, classifier, adjudicator]
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -f docker/classifier.Dockerfile -t classifier-service:0.1.0 .
-      - run: docker save classifier-service:0.1.0 -o classifier-image.tar
+      - run: docker build -f docker/${{ matrix.service }}.Dockerfile -t ${{ matrix.service }}-service:0.1.0 .
+      - run: docker save ${{ matrix.service }}-service:0.1.0 -o ${{ matrix.service }}-image.tar
       - uses: actions/upload-artifact@v4
         with:
-          name: classifier-image
-          path: classifier-image.tar
+          name: ${{ matrix.service }}-image
+          path: ${{ matrix.service }}-image.tar
           retention-days: 1
 
-  deploy-classifier:
-    needs: build-classifier
+  deploy:
+    needs: build
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
-          name: classifier-image
+          pattern: "*-image"
+          merge-multiple: true
 
       - name: Set up SSH
         env:
@@ -61,29 +85,60 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "$OCI_HOST" >> ~/.ssh/known_hosts
 
-      - name: Pull latest manifests/scripts on the node
+      - name: Check that no stopped service would be started
         env:
           OCI_HOST: ${{ secrets.OCI_HOST }}
           OCI_USER: ${{ secrets.OCI_USER }}
+          START_STOPPED: ${{ inputs.start_stopped }}
         run: |
           ssh -i ~/.ssh/deploy_key "$OCI_USER@$OCI_HOST" \
-            'cd ~/real-time-moderation-pipeline && git pull --ff-only origin main'
+            bash -s -- "${START_STOPPED:-false}" < infra/deploy/preflight.sh
 
-      - name: Ship and import the image
+      - name: Check out the tested commit on the node
         env:
           OCI_HOST: ${{ secrets.OCI_HOST }}
           OCI_USER: ${{ secrets.OCI_USER }}
         run: |
-          scp -i ~/.ssh/deploy_key classifier-image.tar "$OCI_USER@$OCI_HOST:/tmp/classifier-image.tar"
-          ssh -i ~/.ssh/deploy_key "$OCI_USER@$OCI_HOST" \
-            'sudo k3s ctr images import /tmp/classifier-image.tar && rm /tmp/classifier-image.tar'
+          ssh -i ~/.ssh/deploy_key "$OCI_USER@$OCI_HOST" bash -s -- "$GITHUB_SHA" <<'EOF'
+          set -euo pipefail
+          cd ~/real-time-moderation-pipeline
+          git fetch origin
+          git checkout --detach "$1"
+          EOF
 
-      - name: Restart classifier and wait for it to come up healthy
+      - name: Ship and import the images
         env:
           OCI_HOST: ${{ secrets.OCI_HOST }}
           OCI_USER: ${{ secrets.OCI_USER }}
         run: |
-          ssh -i ~/.ssh/deploy_key "$OCI_USER@$OCI_HOST" \
-            "kubectl annotate deployment/classifier deploy.git-sha=$GITHUB_SHA --overwrite && \
-             kubectl rollout restart deployment/classifier && \
-             kubectl rollout status deployment/classifier --timeout=180s"
+          for service in ingest classifier adjudicator; do
+            scp -i ~/.ssh/deploy_key "$service-image.tar" "$OCI_USER@$OCI_HOST:/tmp/$service-image.tar"
+            ssh -i ~/.ssh/deploy_key "$OCI_USER@$OCI_HOST" bash -s -- "$service" <<'EOF'
+          set -euo pipefail
+          sudo k3s ctr images import "/tmp/$1-image.tar"
+          rm "/tmp/$1-image.tar"
+          EOF
+          done
+
+      - name: Apply, restart and wait for each service
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key "$OCI_USER@$OCI_HOST" bash -s -- "$GITHUB_SHA" <<'EOF'
+          set -euo pipefail
+          cd ~/real-time-moderation-pipeline
+
+          for component in prometheus grafana; do
+            kubectl apply -k "infra/k8s/base/$component"
+            kubectl rollout status "deployment/$component" --timeout=180s
+          done
+
+          # In this order: ingest last, so its consumers are up before posts arrive.
+          for service in classifier adjudicator ingest; do
+            kubectl apply -k "infra/k8s/base/$service"
+            kubectl annotate "deployment/$service" "deploy.git-sha=$1" --overwrite
+            kubectl rollout restart "deployment/$service"
+            kubectl rollout status "deployment/$service" --timeout=180s
+          done
+          EOF

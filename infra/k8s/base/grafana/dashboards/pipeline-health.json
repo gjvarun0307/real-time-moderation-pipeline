@@ -436,7 +436,6 @@
       "type": "timeseries"
     },
     {
-      "description": "No data until classifier-service exists and emits classifier_consumer_lag (spec §4.2).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -631,6 +630,306 @@
       ],
       "title": "Ingest Pod Up",
       "type": "stat"
+    },
+    {
+      "id": 9,
+      "title": "Verdicts per Second by Decision",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      },
+      "targets": [
+        {
+          "expr": "sum by (decision) (rate(moderation_verdicts_total[5m]))",
+          "legendFormat": "{{decision}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Posts per Second by Resolving Tier",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "targets": [
+        {
+          "expr": "sum by (tier) (rate(moderation_verdicts_total[5m]))",
+          "legendFormat": "tier {{tier}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Verdict Latency (live posts)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(moderation_verdict_latency_seconds_bucket{source=\"live\"}[5m])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(moderation_verdict_latency_seconds_bucket{source=\"live\"}[5m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(moderation_verdict_latency_seconds_bucket{source=\"live\"}[5m])))",
+          "legendFormat": "p99",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Skipped Languages (top 10 over the time range)",
+      "type": "bargauge",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "topk(10, sum by (lang) (increase(ingest_lang_skipped_total[$__range])))",
+          "legendFormat": "{{lang}}",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Failed Database Writes per Second",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 44
+      },
+      "targets": [
+        {
+          "expr": "sum by (job, persist_reason) (rate(classifier_persist_failures_total[5m]))",
+          "legendFormat": "{{job}} {{persist_reason}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Database Size",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 44
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "decbytes",
+          "min": 0,
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 400000000
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "postgres_database_bytes{job=\"classifier\"}",
+          "legendFormat": "size",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "LLM Daily Budget Used",
+      "type": "gauge",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 52
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.8
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "expr": "adjudicator_daily_budget_used_ratio{job=\"classifier\"}",
+          "legendFormat": "used",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "LLM Requests per Hour by Provider and Outcome",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 8,
+        "y": 52
+      },
+      "targets": [
+        {
+          "expr": "sum by (provider, outcome) (increase(adjudicator_requests_total[1h]))",
+          "legendFormat": "{{provider}} {{outcome}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Records Sent to the DLQ (per hour)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 60
+      },
+      "targets": [
+        {
+          "expr": "sum by (job) (increase(moderation_dead_lettered_total[1h]))",
+          "legendFormat": "{{job}}: processing failed",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (reason) (increase(adjudicator_dlq_total{reason!=\"processing_failed\"}[1h]))",
+          "legendFormat": "LLM: {{reason}}",
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (job) (increase(classifier_persist_failures_total[1h]))",
+          "legendFormat": "{{job}}: database write failed",
+          "refId": "C"
+        }
+      ],
+      "description": "Processing failed: classifier and adjudicator records that raised while being handled. LLM: adjudicator records dead-lettered because no LLM reply was usable. Database write failed: counted by the classifier and the adjudicator; each one is followed by a DLQ write, and is still counted if that write fails. Ingest's DLQ writes (schema-invalid events) are not counted by any metric."
+    },
+    {
+      "id": 18,
+      "title": "Firing Alerts",
+      "type": "table",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 60
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true
+            }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "expr": "ALERTS{alertstate=\"firing\"}",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ]
     }
   ],
   "preload": false,

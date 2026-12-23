@@ -3,7 +3,10 @@ kind: Kustomization
 resources:
   - configmap-datasources.yaml
   - configmap-dashboard-provider.yaml
-  - configmap-dashboards.yaml
   - pvc.yaml
   - deployment.yaml
   - service.yaml
+configMapGenerator:
+  - name: grafana-dashboards
+    files:
+      - dashboards/pipeline-health.json

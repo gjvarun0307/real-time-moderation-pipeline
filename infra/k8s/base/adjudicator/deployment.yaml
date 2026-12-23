@@ -6,6 +6,8 @@ metadata:
     app: adjudicator
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: adjudicator
@@ -44,13 +46,7 @@ spec:
             - name: ADJUDICATOR_REDIS_URL
               value: "redis://redis:6379/0"
           resources:
-            # Deliberately light — no model, no heavy compute, just an
-            # occasional REST call on a consumer that sees roughly one
-            # message an hour at the current ADJUDICATION_SAMPLE_BPS.
-            # Matches spec §3.2's explicit 300MB budget line. Check
-            # `kubectl describe node`'s Allocated resources for real
-            # headroom before applying — same lesson as the classifier
-            # CPU-request incident (see CLAUDE.local.md).
+            # Light: no model is loaded, only REST calls to the LLM providers.
             requests:
               cpu: "100m"
               memory: "200Mi"

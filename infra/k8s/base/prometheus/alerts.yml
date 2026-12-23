@@ -1,0 +1,28 @@
+groups:
+  - name: pipeline
+    rules:
+      - alert: ClassifierLagGrowing
+        expr: classifier_consumer_lag > 1000
+        for: 10m
+        annotations:
+          summary: The classifier is more than 1000 posts behind.
+      - alert: VerdictWritesFailing
+        expr: sum(rate(classifier_persist_failures_total[5m])) > 0
+        for: 5m
+        annotations:
+          summary: Verdicts are failing to write to Postgres.
+      - alert: DatabaseNearlyFull
+        expr: postgres_database_bytes{job="classifier"} > 4e8
+        for: 10m
+        annotations:
+          summary: The database is over 400 MB.
+      - alert: ServiceDown
+        # `up` has no series for a pod that does not exist, hence the absent() terms.
+        expr: >-
+          up{job=~"ingest|classifier|adjudicator"} == 0
+          or absent(up{job="ingest"})
+          or absent(up{job="classifier"})
+          or absent(up{job="adjudicator"})
+        for: 5m
+        annotations:
+          summary: "{{ $labels.job }} is down or has no running pod."

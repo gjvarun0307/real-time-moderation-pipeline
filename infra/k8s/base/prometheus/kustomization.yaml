@@ -3,7 +3,11 @@ kind: Kustomization
 resources:
   - serviceaccount.yaml
   - rbac.yaml
-  - configmap.yaml
   - pvc.yaml
   - deployment.yaml
   - service.yaml
+configMapGenerator:
+  - name: prometheus-config
+    files:
+      - prometheus.yml
+      - alerts.yml
