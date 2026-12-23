@@ -1,27 +1,39 @@
+import json
 import time
+import traceback
 from types import SimpleNamespace
 
 import asyncpg
 import orjson
 import pytest
+import structlog
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from classifier import service as service_module
-from classifier.budget_guard import BudgetDecision
+from classifier.budget_guard import BudgetDecision, BudgetGuard
 from classifier.service import ClassifierService
 from classifier.tier1.model import Tier1Result
 from common.config import ClassifierSettings
+from common.dead_letter import TooManyFailures
+from common.logging import configure_logging
 from common.metrics import (
+    classifier_budget_unavailable_total,
+    classifier_escalation_sampled_out_total,
     classifier_persist_failures_total,
     moderation_verdicts_total,
     postgres_database_bytes,
 )
 from common.schemas import EscalateMessage, PostsRawMessage, Verdict
 
+TOPIC = "posts.raw"
+SECRET = "zebra-secret-post-text"
+
 
 class FakeConsumer:
-    def __init__(self, raw_values: list[bytes]) -> None:
+    def __init__(self, raw_values: list[bytes | None]) -> None:
         self._raw_values = raw_values
         self.commits = 0
+        self.commit_error: Exception | None = None
         self.started = False
         self.stopped = False
 
@@ -32,10 +44,12 @@ class FakeConsumer:
         self.stopped = True
 
     async def messages(self):
-        for value in self._raw_values:
-            yield SimpleNamespace(value=value)
+        for offset, value in enumerate(self._raw_values):
+            yield SimpleNamespace(topic=TOPIC, partition=2, offset=offset, value=value)
 
     async def commit(self) -> None:
+        if self.commit_error is not None:
+            raise self.commit_error
         self.commits += 1
 
     async def current_lag(self) -> int:
@@ -49,6 +63,7 @@ class FakeProducer:
         self.produced: list[Verdict] = []
         self.escalated: list[EscalateMessage] = []
         self.dlq: list[tuple[str, object]] = []
+        self.dlq_error: Exception | None = None
 
     async def start(self) -> None:
         self.started = True
@@ -63,6 +78,8 @@ class FakeProducer:
         self.escalated.append(message)
 
     async def produce_dlq(self, reason: str, raw_payload: object) -> None:
+        if self.dlq_error is not None:
+            raise self.dlq_error
         self.dlq.append((reason, raw_payload))
 
 
@@ -167,7 +184,7 @@ def _fixed_decision(decision: str) -> Verdict:
     )
 
 
-def _build(raw_values: list[bytes], allow_sample_bps: int = 0, store_fails: bool = False):
+def _build(raw_values: list[bytes | None], allow_sample_bps: int = 0, store_fails: bool = False):
     consumer = FakeConsumer(raw_values)
     producer = FakeProducer()
     store = FakeStore(fail=store_fails)
@@ -220,17 +237,136 @@ async def test_allow_decision_with_full_sample_rate_is_persisted(monkeypatch):
     assert store.inserted[0][1] == "sample"
 
 
-async def test_malformed_record_is_skipped_without_committing_or_stopping_the_loop(monkeypatch):
-    monkeypatch.setattr(service_module, "decide", _fixed_result(_fixed_decision("ALLOW")))
-    service, consumer, producer, store, _ = _build(
-        [b"not valid json {{{", _post_bytes(post_uri="at://did:plc:b/app.bsky.feed.post/2")]
+def _raising_decide(failing_uri: str):
+    async def decide(message, *, lexicons, tier1, budget_guard, settings):
+        if message.post_uri == failing_uri:
+            raise RuntimeError(f"inference failed on {message.text}")
+        return _fixed_decision("ALLOW")
+
+    return decide
+
+
+BAD_URI = "at://did:plc:bad/app.bsky.feed.post/9"
+
+BAD_RECORDS = [
+    pytest.param(f"not valid json {SECRET}".encode(), "JSONDecodeError", id="invalid-json"),
+    pytest.param(orjson.dumps({"text": SECRET}), "ValidationError", id="invalid-schema"),
+    pytest.param(_post_bytes(post_uri=BAD_URI, text=SECRET), "RuntimeError", id="unexpected"),
+    pytest.param(b"\xff\xfe " + SECRET.encode(), "JSONDecodeError", id="invalid-utf8"),
+]
+
+
+@pytest.mark.parametrize(("bad", "error_type"), BAD_RECORDS)
+async def test_failed_record_goes_to_dlq_is_committed_and_loop_continues(
+    monkeypatch, bad, error_type
+):
+    monkeypatch.setattr(service_module, "decide", _raising_decide(BAD_URI))
+    service, consumer, producer, _store, _ = _build([bad, _post_bytes()])
+
+    await service.run_consume_loop()
+
+    assert producer.dlq == [
+        (
+            "processing_failed",
+            {
+                "topic": TOPIC,
+                "partition": 2,
+                "offset": 0,
+                "error_type": error_type,
+                "raw": bad.decode("utf-8", errors="replace"),
+                "raw_truncated": False,
+            },
+        )
+    ]
+    assert len(producer.produced) == 1
+    assert consumer.commits == 2
+
+
+async def test_record_without_a_value_goes_to_dlq_with_null_raw():
+    service, consumer, producer, _store, _ = _build([None])
+
+    await service.run_consume_loop()
+
+    assert producer.dlq[0][1]["raw"] is None
+    assert consumer.commits == 1
+
+
+async def test_failed_dlq_write_raises_and_commits_nothing(monkeypatch):
+    monkeypatch.setattr(service_module, "decide", _raising_decide(BAD_URI))
+    service, consumer, producer, _store, _ = _build(
+        [_post_bytes(post_uri=BAD_URI, text=SECRET), _post_bytes()]
+    )
+    producer.dlq_error = ConnectionError("broker down")
+
+    with pytest.raises(ConnectionError) as raised:
+        await service.run_consume_loop()
+
+    assert consumer.commits == 0
+    assert producer.produced == []
+    # the crash traceback must not chain the handling error, whose message quotes the post
+    assert SECRET not in "".join(traceback.format_exception(raised.value))
+
+
+async def test_nine_failures_in_a_row_are_committed_and_the_tenth_stops_the_loop(monkeypatch):
+    monkeypatch.setattr(service_module, "decide", _raising_decide(BAD_URI))
+    bad = [_post_bytes(post_uri=BAD_URI, text=SECRET)] * 12
+    service, consumer, producer, _store, _ = _build(bad)
+
+    with pytest.raises(TooManyFailures) as raised:
+        await service.run_consume_loop()
+
+    assert [payload["offset"] for _reason, payload in producer.dlq] == list(range(9))
+    assert consumer.commits == 9
+    assert str(raised.value) == "10 records failed in a row, last error type RuntimeError"
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert SECRET not in "".join(traceback.format_exception(raised.value))
+
+
+async def test_a_handled_record_resets_the_failure_count(monkeypatch):
+    monkeypatch.setattr(service_module, "decide", _raising_decide(BAD_URI))
+    service, consumer, producer, _store, _ = _build(
+        [_post_bytes(post_uri=BAD_URI, text=SECRET)] * 9
+        + [_post_bytes()]
+        + [_post_bytes(post_uri=BAD_URI, text=SECRET)] * 9
     )
 
     await service.run_consume_loop()
 
-    # only the second, valid record was handled and committed
-    assert len(producer.produced) == 1
-    assert consumer.commits == 1
+    assert len(producer.dlq) == 18
+    assert consumer.commits == 19
+
+
+async def test_failed_commit_raises_without_a_dlq_write(monkeypatch):
+    monkeypatch.setattr(service_module, "decide", _fixed_result(_fixed_decision("ALLOW")))
+    service, consumer, producer, _store, _ = _build([_post_bytes()])
+    consumer.commit_error = ConnectionError("broker down")
+
+    with pytest.raises(ConnectionError):
+        await service.run_consume_loop()
+
+    assert producer.dlq == []
+
+
+@pytest.mark.parametrize(("bad", "error_type"), BAD_RECORDS)
+async def test_failed_record_log_has_position_and_no_post_content(
+    monkeypatch, capsys, bad, error_type
+):
+    monkeypatch.setattr(service_module, "decide", _raising_decide(BAD_URI))
+    service, *_ = _build([bad])
+    configure_logging()
+    try:
+        await service.run_consume_loop()
+    finally:
+        structlog.reset_defaults()
+
+    output = capsys.readouterr().out
+    entry = json.loads(output)
+    assert entry["event"] == "classifier_record_handling_failed"
+    assert entry["level"] == "error"
+    assert (entry["topic"], entry["partition"], entry["offset"]) == (TOPIC, 2, 0)
+    assert entry["error_type"] == error_type
+    for leaked in (SECRET, BAD_URI, "a" * 32):
+        assert leaked not in output
 
 
 async def test_escalate_message_is_produced_and_skips_verdict_path(monkeypatch):
@@ -348,3 +484,40 @@ async def test_db_size_loop_sets_the_gauge_and_survives_a_failed_query(monkeypat
 
     assert observed == [1234, 1234, 5678]
     assert sleeps == [3600.0, 3600.0, 3600.0]
+
+
+class UnreachableRedis:
+    async def is_active(self) -> bool:
+        raise RedisConnectionError("unreachable")
+
+
+class ScoringTier1:
+    model_version = "tier1-onnx-fake"
+
+    def infer(self, text: str) -> Tier1Result:
+        labels = ("toxic", "severe_toxic", "obscene", "threat", "insult", "identity_hate")
+        score = 0.55 if "uncertain" in text else 0.01
+        return Tier1Result(scores=dict.fromkeys(labels, score), seq_len=10)
+
+
+async def test_redis_outage_still_gives_every_post_a_verdict():
+    uncertain = _post_bytes(text="an uncertain remark about the other team today")
+    clear = _post_bytes(text="a perfectly ordinary remark about the weather today")
+    records = [uncertain] * 12 + [clear] + [uncertain] * 3
+    service, consumer, producer, _store, _ = _build(records)
+    service._tier1 = ScoringTier1()
+    service._budget_guard = BudgetGuard(None, 10_000, 1000, UnreachableRedis())
+    unavailable = classifier_budget_unavailable_total.labels(lang="en")
+    sampled_out = classifier_escalation_sampled_out_total.labels(lang="en")
+    unavailable_before = unavailable._value.get()
+    sampled_out_before = sampled_out._value.get()
+
+    await service.run_consume_loop()
+
+    assert producer.dlq == []
+    assert producer.escalated == []
+    assert consumer.commits == len(records)
+    assert [v.low_confidence for v in producer.produced] == [True] * 12 + [False] + [True] * 3
+    assert {v.resolved_tier for v in producer.produced} == {1}
+    assert unavailable._value.get() == unavailable_before + 15
+    assert sampled_out._value.get() == sampled_out_before

@@ -1,7 +1,13 @@
 from datetime import UTC, datetime
 
-from classifier.budget_guard import BudgetGuard
+import pytest
+import structlog
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
+from classifier.budget_guard import BudgetCounter, BudgetGuard
 from common.metrics import adjudicator_daily_budget_used_ratio
+from common.redis_flag import RedisFlag
 
 _NOW = datetime(2026, 8, 24, tzinfo=UTC)
 
@@ -157,3 +163,47 @@ async def test_zero_cap_reports_the_budget_as_used_up():
 
     assert decision.budget_exhausted is True
     assert adjudicator_daily_budget_used_ratio._value.get() == 1.0
+
+
+async def _unreachable(*_args):
+    raise RedisConnectionError("unreachable")
+
+
+async def _timed_out(*_args):
+    raise RedisTimeoutError("timed out")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("failing", ["is_active", "current_count", "increment"])
+@pytest.mark.parametrize("failure", [_unreachable, _timed_out])
+async def test_redis_failure_means_unavailable_and_no_escalation(failing, force, failure):
+    counter = FakeBudgetCounter()
+    flag = FakeOverflowFlag()
+    setattr(flag if failing == "is_active" else counter, failing, failure)
+    guard = BudgetGuard(counter, 10_000, 1000, flag)
+
+    with structlog.testing.capture_logs() as logs:
+        decision = await guard.decide("post-a", now=_NOW, force=force)
+
+    assert decision.unavailable is True
+    assert decision.escalate is False
+    assert decision.budget_exhausted is False
+    assert [(e["event"], e["log_level"]) for e in logs] == [("budget_guard_unavailable", "warning")]
+    assert set(logs[0]) == {"event", "log_level", "error_type"}
+
+
+async def test_a_working_redis_is_not_reported_unavailable():
+    decision = await _guard(FakeBudgetCounter(), 10_000, 1000).decide("x", now=_NOW)
+
+    assert decision.unavailable is False
+
+
+def test_redis_clients_have_short_timeouts():
+    clients = [
+        BudgetCounter("redis://localhost", "p")._client,
+        RedisFlag("redis://localhost", "k", 30)._client,
+    ]
+
+    for client in clients:
+        options = client.connection_pool.connection_kwargs
+        assert (options["socket_timeout"], options["socket_connect_timeout"]) == (2, 2)

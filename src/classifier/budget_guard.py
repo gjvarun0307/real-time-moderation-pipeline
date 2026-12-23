@@ -7,10 +7,11 @@ from datetime import UTC, datetime
 
 import redis.asyncio as redis
 import structlog
+from redis.exceptions import RedisError
 
 from common.determinism import deterministic_fraction
 from common.metrics import adjudicator_budget_exhausted_total, adjudicator_daily_budget_used_ratio
-from common.redis_flag import RedisFlag
+from common.redis_flag import REDIS_TIMEOUT_SECONDS, RedisFlag
 
 logger = structlog.get_logger()
 
@@ -22,7 +23,12 @@ class BudgetCounter:
     out naturally."""
 
     def __init__(self, redis_url: str, key_prefix: str) -> None:
-        self._client = redis.from_url(redis_url, decode_responses=True)
+        self._client = redis.from_url(
+            redis_url,
+            decode_responses=True,
+            socket_timeout=REDIS_TIMEOUT_SECONDS,
+            socket_connect_timeout=REDIS_TIMEOUT_SECONDS,
+        )
         self._key_prefix = key_prefix
 
     def _key(self, now: datetime) -> str:
@@ -48,6 +54,7 @@ class BudgetDecision:
     escalate: bool
     budget_exhausted: bool
     overflow_active: bool = False
+    unavailable: bool = False
 
 
 class BudgetGuard:
@@ -67,9 +74,16 @@ class BudgetGuard:
     ) -> BudgetDecision:
         """Decide whether to escalate, counting it against the daily quota.
 
-        force skips sampling, not the overflow flag or the daily cap.
+        force skips sampling, not the overflow flag or the daily cap. If Redis
+        fails, the quota cannot be checked, so the post is not escalated.
         """
-        now = now or datetime.now(UTC)
+        try:
+            return await self._decide(post_id, now or datetime.now(UTC), force)
+        except RedisError as error:
+            logger.warning("budget_guard_unavailable", error_type=type(error).__name__)
+            return BudgetDecision(escalate=False, budget_exhausted=False, unavailable=True)
+
+    async def _decide(self, post_id: str, now: datetime, force: bool) -> BudgetDecision:
 
         if await self._overflow_flag.is_active():
             return BudgetDecision(escalate=False, budget_exhausted=False, overflow_active=True)

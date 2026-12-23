@@ -12,6 +12,7 @@ from classifier.tier0.lexicon import Lexicon, load_lexicons
 from classifier.tier1.download import fetch_model_artifacts
 from classifier.tier1.model import Tier1Model
 from common.config import ClassifierSettings
+from common.dead_letter import DeadLetters
 from common.metrics import (
     classifier_consumer_lag,
     classifier_verdict_latency_seconds,
@@ -43,6 +44,7 @@ class ClassifierService:
         self._settings = settings
         self._consumer = consumer
         self._producer = producer
+        self._dead_letters = DeadLetters(producer, "classifier_record_handling_failed")
         self._store = store
         self._tier0_lexicons = tier0_lexicons
         self._tier1 = tier1
@@ -67,11 +69,17 @@ class ClassifierService:
 
     async def run_consume_loop(self) -> None:
         async for record in self._consumer.messages():
+            failure: Exception | None = None
             try:
                 await self._handle_record(record.value)
-            except Exception:
-                logger.exception("classifier_record_handling_failed")
-                continue
+            except Exception as error:
+                failure = error
+            # Handled outside the except block so that nothing raised here
+            # chains the handling error, whose message can quote the post.
+            if failure is None:
+                self._dead_letters.succeeded()
+            else:
+                await self._dead_letters.failed(record, failure)
             await self._consumer.commit()
 
     async def run_lag_reporter_loop(self) -> None:

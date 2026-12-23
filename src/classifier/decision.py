@@ -12,6 +12,7 @@ from classifier.tier0.lexicon import Lexicon
 from classifier.tier1.model import Tier1Model, Tier1Result
 from common.config import ClassifierSettings
 from common.metrics import (
+    classifier_budget_unavailable_total,
     classifier_escalated_total,
     classifier_escalation_overflow_skipped_total,
     classifier_escalation_sampled_out_total,
@@ -170,7 +171,9 @@ async def decide(
         classifier_escalated_total.labels(lang=message.lang_predicted).inc()
         return _escalate_message(message, tier1_result, tier1.model_version)
 
-    if outcome.overflow_active:
+    if outcome.unavailable:
+        classifier_budget_unavailable_total.labels(lang=message.lang_predicted).inc()
+    elif outcome.overflow_active:
         classifier_escalation_overflow_skipped_total.labels(lang=message.lang_predicted).inc()
     else:
         classifier_escalation_sampled_out_total.labels(lang=message.lang_predicted).inc()

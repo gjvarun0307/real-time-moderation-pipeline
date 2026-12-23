@@ -140,6 +140,12 @@ classifier_escalation_overflow_skipped_total = Counter(
     ["lang"],
 )
 
+classifier_budget_unavailable_total = Counter(
+    "classifier_budget_unavailable_total",
+    "Uncertain-band posts resolved locally because the quota could not be checked, by language",
+    ["lang"],
+)
+
 adjudicator_requests_total = Counter(
     "adjudicator_requests_total",
     "Adjudication requests, by provider and outcome",
@@ -225,3 +231,10 @@ def record_verdict(verdict: Verdict) -> None:
     moderation_verdict_latency_seconds.labels(tier=tier, source=verdict.source).observe(
         verdict.latency_ms / 1000
     )
+
+
+moderation_dead_lettered_total = Counter(
+    "moderation_dead_lettered_total",
+    "Records written to the DLQ because handling them failed, by error type",
+    ["error_type"],
+)

@@ -1,21 +1,37 @@
+import json
+import traceback
 from types import SimpleNamespace
 
 import asyncpg
 import orjson
 import pytest
+import structlog
 from pydantic import ValidationError
+from redis.exceptions import ConnectionError as RedisConnectionError
 
+from adjudicator import service as service_module
 from adjudicator.client import AdjudicateOutcome
 from adjudicator.service import AdjudicatorService
 from common.config import AdjudicatorSettings, ClassifierSettings
-from common.metrics import adjudicator_dlq_total, moderation_verdicts_total
+from common.dead_letter import TooManyFailures
+from common.logging import configure_logging
+from common.metrics import (
+    adjudicator_consumer_lag,
+    adjudicator_dlq_total,
+    adjudicator_overflow_active,
+    moderation_verdicts_total,
+)
 from common.schemas import AdjudicateResponse, EscalateMessage, Verdict
+
+TOPIC = "moderation.escalate"
+SECRET = "zebra-secret-post-text"
 
 
 class FakeConsumer:
-    def __init__(self, raw_values: list[bytes]) -> None:
+    def __init__(self, raw_values: list[bytes | None]) -> None:
         self._raw_values = raw_values
         self.commits = 0
+        self.commit_error: Exception | None = None
         self.started = False
         self.stopped = False
 
@@ -26,10 +42,12 @@ class FakeConsumer:
         self.stopped = True
 
     async def messages(self):
-        for value in self._raw_values:
-            yield SimpleNamespace(value=value)
+        for offset, value in enumerate(self._raw_values):
+            yield SimpleNamespace(topic=TOPIC, partition=2, offset=offset, value=value)
 
     async def commit(self) -> None:
+        if self.commit_error is not None:
+            raise self.commit_error
         self.commits += 1
 
     async def current_lag(self) -> int:
@@ -43,6 +61,7 @@ class FakeProducer:
         self.produced: list[Verdict] = []
         self.dlq: list[tuple[str, object]] = []
         self.sent: list[str] = []
+        self.dlq_error: Exception | None = None
 
     async def start(self) -> None:
         self.started = True
@@ -55,6 +74,8 @@ class FakeProducer:
         self.sent.append("verdict")
 
     async def produce_dlq(self, reason: str, raw_payload) -> None:
+        if self.dlq_error is not None:
+            raise self.dlq_error
         self.dlq.append((reason, raw_payload))
         self.sent.append("dlq")
 
@@ -116,13 +137,14 @@ def _escalate_bytes(
     post_uri: str = "at://did:plc:a/app.bsky.feed.post/1",
     source: str = "live",
     tier1_score_toxic: float = 0.5,
+    text: str = "hi",
 ) -> bytes:
     message = EscalateMessage(
         id="01a01982-4c32-7782-9857-43f3fff3a7ec",
         post_uri=post_uri,
         author_hash="a" * 32,
-        text="hi",
-        text_normalized="hi",
+        text=text,
+        text_normalized=text,
         lang_predicted="en",
         lang_declared="en",
         lang_confidence=0.9,
@@ -135,11 +157,16 @@ def _escalate_bytes(
     return orjson.dumps(message.model_dump())
 
 
-def _build(raw_values: list[bytes], outcome: AdjudicateOutcome, store: FakeStore | None = None):
+def _build(
+    raw_values: list[bytes | None],
+    outcome: AdjudicateOutcome,
+    store: FakeStore | None = None,
+    client: FakeAdjudicatorClient | None = None,
+):
     consumer = FakeConsumer(raw_values)
     producer = FakeProducer()
     overflow_flag = FakeOverflowFlag()
-    client = FakeAdjudicatorClient(outcome)
+    client = client or FakeAdjudicatorClient(outcome)
     service = AdjudicatorService(
         settings=_settings(),
         consumer=consumer,
@@ -149,6 +176,20 @@ def _build(raw_values: list[bytes], outcome: AdjudicateOutcome, store: FakeStore
         client=client,
     )
     return service, consumer, producer, overflow_flag, client
+
+
+def _verdict_outcome(decision: str = "BLOCK") -> AdjudicateOutcome:
+    response = AdjudicateResponse(
+        decision=decision,
+        score_toxic=0.9,
+        score_severe=0.5,
+        score_obscene=0.1,
+        score_threat=0.7,
+        score_insult=0.3,
+        score_identity=0.1,
+        rationale="r",
+    )
+    return AdjudicateOutcome(kind="verdict", response=response, provider="groq")
 
 
 async def test_verdict_outcome_is_produced_and_committed():
@@ -248,18 +289,131 @@ def test_tau_mid_default_matches_the_classifier():
     )
 
 
-async def test_malformed_record_is_skipped_without_committing_or_stopping_the_loop():
-    outcome = AdjudicateOutcome(kind="dlq", reason="unused")
-    service, consumer, producer, _flag, client = _build(
-        [b"not valid json {{{", _escalate_bytes(post_uri="at://did:plc:b/app.bsky.feed.post/2")],
-        outcome,
+BAD_URI = "at://did:plc:bad/app.bsky.feed.post/9"
+
+BAD_RECORDS = [
+    pytest.param(f"not valid json {SECRET}".encode(), "JSONDecodeError", id="invalid-json"),
+    pytest.param(orjson.dumps({"text": SECRET}), "ValidationError", id="invalid-schema"),
+    pytest.param(_escalate_bytes(post_uri=BAD_URI, text=SECRET), "RuntimeError", id="unexpected"),
+    pytest.param(b"\xff\xfe " + SECRET.encode(), "JSONDecodeError", id="invalid-utf8"),
+]
+
+
+class FailingAdjudicatorClient(FakeAdjudicatorClient):
+    async def adjudicate(self, message: EscalateMessage) -> AdjudicateOutcome:
+        if message.post_uri == BAD_URI:
+            raise RuntimeError(f"adjudication failed on {message.text}")
+        return await super().adjudicate(message)
+
+
+def _build_failing(raw_values: list[bytes]):
+    outcome = _verdict_outcome()
+    service, consumer, producer, _flag, _client = _build(
+        raw_values, outcome, client=FailingAdjudicatorClient(outcome)
+    )
+    return service, consumer, producer
+
+
+def _processing_failed_count() -> float:
+    return adjudicator_dlq_total.labels(reason="processing_failed")._value.get()
+
+
+@pytest.mark.parametrize(("bad", "error_type"), BAD_RECORDS)
+async def test_failed_record_goes_to_dlq_is_committed_and_loop_continues(bad, error_type):
+    service, consumer, producer = _build_failing([bad, _escalate_bytes()])
+    before = _processing_failed_count()
+
+    await service.run_consume_loop()
+
+    assert producer.dlq == [
+        (
+            "processing_failed",
+            {
+                "topic": TOPIC,
+                "partition": 2,
+                "offset": 0,
+                "error_type": error_type,
+                "raw": bad.decode("utf-8", errors="replace"),
+                "raw_truncated": False,
+            },
+        )
+    ]
+    assert len(producer.produced) == 1
+    assert consumer.commits == 2
+    assert _processing_failed_count() == before + 1
+
+
+async def test_failed_dlq_write_raises_and_commits_nothing():
+    service, consumer, producer = _build_failing(
+        [_escalate_bytes(post_uri=BAD_URI, text=SECRET), _escalate_bytes()]
+    )
+    producer.dlq_error = ConnectionError("broker down")
+    before = _processing_failed_count()
+
+    with pytest.raises(ConnectionError) as raised:
+        await service.run_consume_loop()
+
+    assert consumer.commits == 0
+    assert producer.produced == []
+    assert _processing_failed_count() == before
+    # the crash traceback must not chain the handling error, whose message quotes the post
+    assert SECRET not in "".join(traceback.format_exception(raised.value))
+
+
+async def test_nine_failures_in_a_row_are_committed_and_the_tenth_stops_the_loop():
+    bad = [_escalate_bytes(post_uri=BAD_URI, text=SECRET)] * 12
+    service, consumer, producer = _build_failing(bad)
+
+    with pytest.raises(TooManyFailures) as raised:
+        await service.run_consume_loop()
+
+    assert [payload["offset"] for _reason, payload in producer.dlq] == list(range(9))
+    assert consumer.commits == 9
+    assert str(raised.value) == "10 records failed in a row, last error type RuntimeError"
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert SECRET not in "".join(traceback.format_exception(raised.value))
+
+
+async def test_a_handled_record_resets_the_failure_count():
+    service, consumer, producer = _build_failing(
+        [_escalate_bytes(post_uri=BAD_URI, text=SECRET)] * 9
+        + [_escalate_bytes()]
+        + [_escalate_bytes(post_uri=BAD_URI, text=SECRET)] * 9
     )
 
     await service.run_consume_loop()
 
-    # only the second, valid record reached the client and got committed
-    assert len(client.calls) == 1
-    assert consumer.commits == 1
+    assert len(producer.dlq) == 18
+    assert consumer.commits == 19
+
+
+async def test_failed_commit_raises_without_a_dlq_write():
+    service, consumer, producer = _build_failing([_escalate_bytes()])
+    consumer.commit_error = ConnectionError("broker down")
+
+    with pytest.raises(ConnectionError):
+        await service.run_consume_loop()
+
+    assert producer.dlq == []
+
+
+@pytest.mark.parametrize(("bad", "error_type"), BAD_RECORDS)
+async def test_failed_record_log_has_position_and_no_post_content(capsys, bad, error_type):
+    service, _consumer, _producer = _build_failing([bad])
+    configure_logging()
+    try:
+        await service.run_consume_loop()
+    finally:
+        structlog.reset_defaults()
+
+    output = capsys.readouterr().out
+    entry = json.loads(output)
+    assert entry["event"] == "adjudicator_record_handling_failed"
+    assert entry["level"] == "error"
+    assert (entry["topic"], entry["partition"], entry["offset"]) == (TOPIC, 2, 0)
+    assert entry["error_type"] == error_type
+    for leaked in (SECRET, BAD_URI, "a" * 32):
+        assert leaked not in output
 
 
 async def test_start_and_stop_wire_through_to_all_collaborators():
@@ -275,20 +429,6 @@ async def test_start_and_stop_wire_through_to_all_collaborators():
     assert service.is_ready() is False
     assert consumer.stopped and producer.stopped and store.stopped
     assert overflow_flag.closed is True
-
-
-def _verdict_outcome(decision: str = "BLOCK") -> AdjudicateOutcome:
-    response = AdjudicateResponse(
-        decision=decision,
-        score_toxic=0.9,
-        score_severe=0.5,
-        score_obscene=0.1,
-        score_threat=0.7,
-        score_insult=0.3,
-        score_identity=0.1,
-        rationale="r",
-    )
-    return AdjudicateOutcome(kind="verdict", response=response, provider="groq")
 
 
 async def test_adjudicator_saves_its_verdict():
@@ -370,3 +510,38 @@ def test_database_url_is_required_and_sample_rate_defaults(monkeypatch):
     with pytest.raises(ValidationError):
         AdjudicatorSettings(groq_api_key="k", gemini_api_key="k", _env_file=None)
     assert _settings().allow_sample_bps == 100
+
+
+class _StopLoop(Exception):
+    pass
+
+
+@pytest.mark.parametrize("lag", [0, 10_000])
+async def test_lag_loop_survives_a_redis_error(monkeypatch, lag):
+    service, consumer, _producer, flag, _client = _build([], _verdict_outcome())
+    lags = [lag + 1, lag + 2]
+    seen: list[float] = []
+
+    async def current_lag() -> int:
+        return lags.pop(0)
+
+    async def unreachable() -> None:
+        raise RedisConnectionError("unreachable")
+
+    async def fake_sleep(_seconds: float) -> None:
+        if len(lags) < 2:
+            seen.append(adjudicator_consumer_lag._value.get())
+        if not lags:
+            raise _StopLoop
+
+    consumer.current_lag = current_lag
+    flag.set_active = flag.clear = unreachable
+    monkeypatch.setattr(service_module.asyncio, "sleep", fake_sleep)
+    adjudicator_overflow_active.set(7)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(_StopLoop):
+        await service.run_lag_reporter_loop()
+
+    assert seen == [lag + 1, lag + 2]
+    assert adjudicator_overflow_active._value.get() == 7
+    assert [(e["log_level"], e["error_type"]) for e in logs] == [("warning", "ConnectionError")] * 2

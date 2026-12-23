@@ -4,6 +4,7 @@ from pathlib import Path
 import aiohttp
 import orjson
 import structlog
+from redis.exceptions import RedisError
 
 from adjudicator.circuit_breaker import CircuitBreaker
 from adjudicator.client import AdjudicatorClient
@@ -17,6 +18,7 @@ from adjudicator.providers.groq import GroqProvider
 from adjudicator.token_bucket import TokenBucket
 from adjudicator.verdict_builder import build_fallback_verdict, build_verdict
 from common.config import AdjudicatorSettings
+from common.dead_letter import DeadLetters
 from common.metrics import (
     adjudicator_consumer_lag,
     adjudicator_dlq_total,
@@ -46,6 +48,7 @@ class AdjudicatorService:
         self._settings = settings
         self._consumer = consumer
         self._producer = producer
+        self._dead_letters = DeadLetters(producer, "adjudicator_record_handling_failed")
         self._overflow_flag = overflow_flag
         self._store = store
         # Pre-supplied in tests; built for real in start() otherwise —
@@ -121,11 +124,18 @@ class AdjudicatorService:
 
     async def run_consume_loop(self) -> None:
         async for record in self._consumer.messages():
+            failure: Exception | None = None
             try:
                 await self._handle_record(record.value)
-            except Exception:
-                logger.exception("adjudicator_record_handling_failed")
-                continue
+            except Exception as error:
+                failure = error
+            # Handled outside the except block so that nothing raised here
+            # chains the handling error, whose message can quote the post.
+            if failure is None:
+                self._dead_letters.succeeded()
+            else:
+                await self._dead_letters.failed(record, failure)
+                adjudicator_dlq_total.labels(reason="processing_failed").inc()
             await self._consumer.commit()
 
     async def run_lag_reporter_loop(self) -> None:
@@ -133,12 +143,15 @@ class AdjudicatorService:
             await asyncio.sleep(LAG_REPORT_INTERVAL_SECONDS)
             lag = await self._consumer.current_lag()
             adjudicator_consumer_lag.set(lag)
-            if should_activate_overflow(lag, self._settings.overflow_lag_threshold):
-                await self._overflow_flag.set_active()
-                adjudicator_overflow_active.set(1)
-            else:
-                await self._overflow_flag.clear()
-                adjudicator_overflow_active.set(0)
+            try:
+                if should_activate_overflow(lag, self._settings.overflow_lag_threshold):
+                    await self._overflow_flag.set_active()
+                    adjudicator_overflow_active.set(1)
+                else:
+                    await self._overflow_flag.clear()
+                    adjudicator_overflow_active.set(0)
+            except RedisError as error:
+                logger.warning("adjudicator_overflow_flag_failed", error_type=type(error).__name__)
 
     async def _handle_record(self, raw_value: bytes) -> None:
         assert self._client is not None
